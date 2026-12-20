@@ -1,0 +1,69 @@
+From a9447eebf1dfa695da32bffc61533cddd2485e95 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 12:39:19 +0000
+Subject: [PATCH 11/15] ms419xx: af3 in 2-microstep units
+
+The trace on the camera: a crest ~60 microsteps wide over a floor of
+2000-3300, found and landed on, but slowly -- 100+ coarse strides of 20
+and a 1-microstep landing creep of 40+ steps. In 2-microstep units the
+stride is 40 (still under the crest's width) and the creep halves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 20 +++++++++++++-------
+ 1 file changed, 13 insertions(+), 7 deletions(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 249f9c4..99b6935 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -1104,16 +1104,22 @@ static bool m4_has_presets(void) { return true; }
+ // the best position from a fixed side, rather than af2's timed sweeps, which
+ // landed off the crest on this gear. af3 counts from the near end of the travel;
+ // that is focus_near here (the sensor edge is 0).
+-#define M4_FOCUS_TRAVEL 7000      // near limit -2800 to past the farthest crest seen (+1700)
+-#define M4_FOCUS_BACKLASH 80      // microsteps, an estimate; af3 lands by the picture anyway
++// af3 works in units of M4_FOCUS_UNIT microsteps: a focus crest on this lens is
++// ~60 microsteps wide, so af3's single-microstep landing creep (sized for a
++// razor-thin crest) only cost time, and its 20-step coarse stride may as well
++// be 40 microsteps.
++#define M4_FOCUS_UNIT 2
++#define M4_FOCUS_TRAVEL (7000 / M4_FOCUS_UNIT)   // near limit -2800 to past the farthest crest
++#define M4_FOCUS_BACKLASH (80 / M4_FOCUS_UNIT)   // an estimate; af3 lands by the picture anyway
+ 
+ static int focus_origin(void) { return s_tune.focus_near != MS4_UNSET ? s_tune.focus_near : -2800; }
+ 
+-// Move focus exactly n microsteps (dir +1 far, -1 near); blocks the caller (the
++// Move focus exactly `units` af3 units (dir +1 far, -1 near); blocks the caller (the
+ // focus worker) until the stepping thread has done it. Returns what moved: less
+ // at a limit, 0 if refused (homing, closed).
+-static int m4_focus_step(int dir, int n) {
+-    if (n <= 0 || !dir) return 0;
++static int m4_focus_step(int dir, int units) {
++    if (units <= 0 || !dir) return 0;
++    int n = units * M4_FOCUS_UNIT;
+     pthread_mutex_lock(&s_mu);
+     if (!s_run || s_homing) {
+         pthread_mutex_unlock(&s_mu);
+@@ -1129,7 +1135,7 @@ static int m4_focus_step(int dir, int n) {
+     }
+     int moved = s_lens_homed ? abs(s_pos[MS4_FOCUS] - from) : n - (s_left[MS4_FOCUS] > 0 ? s_left[MS4_FOCUS] : 0);
+     pthread_mutex_unlock(&s_mu);
+-    return moved;
++    return moved / M4_FOCUS_UNIT;
+ }
+ 
+ // The reference is taken at open, on the sensor: here it only says whether it was.
+@@ -1146,7 +1152,7 @@ static int m4_focus_pos(void) {
+     int p = s_pos[MS4_FOCUS] - focus_origin();
+     pthread_mutex_unlock(&s_mu);
+     if (!homed) return -1;   // not known
+-    return p < 0 ? 0 : p;
++    return p < 0 ? 0 : p / M4_FOCUS_UNIT;
+ }
+ 
+ static int m4_focus_last_dir(void) {
+-- 
+2.43.0
+

@@ -1,0 +1,47 @@
+From 39eef20b5b7add0fae0835b023232ec2c6328c49 Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sat, 21 Nov 2026 23:20:01 +0000
+Subject: [PATCH 03/15] ms419xx: long-range IR pair (GPIO7_5) follows the night
+ state
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 11 ++++++++++-
+ 1 file changed, 10 insertions(+), 1 deletion(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index d7e279f..6f80c36 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -99,6 +99,12 @@ static const int vd_pin[2][2] = {{1, 6}, {1, 7}};
+ #define RSTB_PIN 3
+ #define PIEN_GRP 0
+ #define PIEN_PIN 5
++// The long-range IR pair at the top of the WZ500 (the vendor's "whelp_neg",
++// its GPIO 62 counted from 1): on, high, with the filter out at night. The
++// vendor lights it only past ~7x zoom; with no zoom position yet it follows
++// the night state alone.
++#define FARIR_GRP 7
++#define FARIR_PIN 5
+ 
+ static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
+@@ -281,10 +287,13 @@ static int core_night(void) {
+ // Swing the filter. Blocks for MS4_IRCUT_MS; called from the stepping thread
+ // with s_mu released.
+ static bool ircut_drive(bool night) {
++    gpio_out(FARIR_GRP, FARIR_PIN);
++    gpio_set(FARIR_GRP, FARIR_PIN, night);
+     bool ok = wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE) && wr(MS4_IRCUT_REG, ms4_ircut(night));
+     sleep_us(MS4_IRCUT_MS * 1000L);
+     ok &= wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE);
+-    log_i("ms419xx: IR-cut to %s%s", night ? "night" : "day", ok ? "" : " (SPI failed)");
++    log_i("ms419xx: IR-cut to %s, long-range IR %s%s", night ? "night" : "day",
++          night ? "on" : "off", ok ? "" : " (SPI failed)");
+     return ok;
+ }
+ 
+-- 
+2.43.0
+

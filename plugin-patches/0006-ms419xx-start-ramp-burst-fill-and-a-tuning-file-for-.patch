@@ -1,0 +1,306 @@
+From e5b18cbf09c4f045f8dc375dc8b3ebf9d17e9a4d Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sun, 22 Nov 2026 09:45:38 +0000
+Subject: [PATCH 06/15] ms419xx: start ramp, burst fill and a tuning file for
+ quieter motors
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h | 22 ++++++++++++++
+ src/act_ms419xx.c     | 50 ++++++++++++++++++++++++-------
+ src/ms419xx_calc.c    | 69 +++++++++++++++++++++++++++++++++++++++++++
+ tests/ms419xx_test.c  | 35 ++++++++++++++++++++++
+ 4 files changed, 166 insertions(+), 10 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index 273773b..b3d2992 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -50,6 +50,28 @@ uint16_t ms4_psum(int steps, int raw);
+ // one VD period. Clamped to 1..0xFFFF.
+ uint16_t ms4_intct(int steps);
+ 
++// The same for a burst that fills `fill_pct` percent of the VD period: under
++// 100 the burst ends before the next pulse instead of being cut by it.
++uint16_t ms4_intct_fill(int steps, int fill_pct);
++
++// Board tuning, from MS4_CONF_PATH: one `key=value` per line, `#` comments.
++//   fill=50..100      percent of each VD period a burst spans (default 100)
++//   ramp=0..10        bursts to reach full speed from a stand (default 3)
++//   <axis>_duty=0..255  drive duty while moving (pan, tilt, zoom, focus)
++//   <axis>_speed=1..255 microsteps per 25 ms at full speed
++#define MS4_CONF_PATH "/etc/ms419xx.conf"
++typedef struct Ms4Tune {
++    int fill_pct;
++    int ramp;
++    Ms4Channel ch[MS4_AXES];
++} Ms4Tune;
++void ms4_tune_defaults(Ms4Tune *t);
++bool ms4_tune_line(Ms4Tune *t, const char *line);
++
++// Microsteps for the n-th burst (0 first) of a move whose full burst is
++// `burst`, rising over `ramp` bursts.
++int ms4_ramp_steps(int burst, int n, int ramp);
++
+ // Which axes a verb drives and which way (+1 positive as above, -1 the other
+ // way, 0 untouched). False for a verb this chip does not carry (day/night).
+ bool ms4_verb_dirs(enum PtzVerb v, int dir[MS4_AXES]);
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index bcebe2b..aab02f3 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -138,6 +138,32 @@ static bool s_home_cancel = false;
+ static bool s_dirty = false;
+ static bool s_limit_said[2][2];
+ 
++// The board tuning (MS4_CONF_PATH over ms4_channels), read at open.
++static Ms4Tune s_tune;
++#define s_ch s_tune.ch
++// Bursts since each axis started moving, for the start ramp.
++static int s_runn[MS4_AXES];
++
++static void load_tune(void) {
++    ms4_tune_defaults(&s_tune);
++    FILE *f = fopen(MS4_CONF_PATH, "r");
++    if (!f) return;
++    char line[128];
++    int n = 0;
++    while (fgets(line, sizeof line, f)) {
++        n++;
++        line[strcspn(line, "\r\n")] = 0;
++        if (!ms4_tune_line(&s_tune, line)) {
++            log_w("ms419xx: %s:%d: ignoring '%s'", MS4_CONF_PATH, n, line);
++        }
++    }
++    fclose(f);
++    log_i("ms419xx: tuning fill=%d%% ramp=%d pan %d/%#x tilt %d/%#x zoom %d/%#x focus %d/%#x",
++          s_tune.fill_pct, s_tune.ramp, s_ch[0].burst, s_ch[0].ppw_run & 0xFF, s_ch[1].burst,
++          s_ch[1].ppw_run & 0xFF, s_ch[2].burst, s_ch[2].ppw_run & 0xFF, s_ch[3].burst,
++          s_ch[3].ppw_run & 0xFF);
++}
++
+ static int travel_of(int a) { return a == MS4_PAN ? MS4_PAN_TRAVEL : MS4_TILT_TRAVEL; }
+ static int margin_of(int a) { return a == MS4_PAN ? MS4_PAN_MARGIN : MS4_TILT_MARGIN; }
+ 
+@@ -361,11 +387,11 @@ static bool seek_wanted(void) {
+ // Drive one axis `total` microsteps in `dir`, burst by burst, ignoring limits.
+ // Blocking; the stepping thread only, with s_mu released. False if stopped.
+ static bool drive(int a, int dir, int total) {
+-    const Ms4Channel *c = &ms4_channels[a];
++    const Ms4Channel *c = &s_ch[a];
+     bool ok = wr(c->ppw, c->ppw_run);
+     while (ok && total > 0 && seek_wanted()) {
+         int n = total < c->burst ? total : c->burst;
+-        ok &= wr(c->intct, ms4_intct(n));
++        ok &= wr(c->intct, ms4_intct_fill(n, s_tune.fill_pct));
+         ok &= wr(c->psum, ms4_psum(n, ms4_raw(a, dir)));
+         gpio_set(vd_pin[c->vd][0], vd_pin[c->vd][1], true);
+         sleep_us(100);
+@@ -443,7 +469,7 @@ static void *step_thread(void *arg) {
+             gen[a] = s_gen[a];
+             steps[a] = 0;
+             if (!dir[a]) continue;
+-            steps[a] = ms4_channels[a].burst;
++            steps[a] = ms4_ramp_steps(s_ch[a].burst, s_runn[a], s_tune.ramp);
+             if (s_left[a] >= 0 && steps[a] > s_left[a]) steps[a] = s_left[a];
+             if ((a == MS4_PAN || a == MS4_TILT) && s_homed) {
+                 steps[a] = ms4_clamp(s_pos[a], dir[a], steps[a], travel_of(a), margin_of(a));
+@@ -466,10 +492,11 @@ static void *step_thread(void *arg) {
+                 pthread_mutex_unlock(&s_mu);
+                 for (int a = 0; a < MS4_AXES; a++) {
+                     if (!was[a]) continue;
+-                    wr(ms4_channels[a].psum, ms4_psum(0, 0));
+-                    wr(ms4_channels[a].ppw, ms4_channels[a].ppw_idle);
++                    wr(s_ch[a].psum, ms4_psum(0, 0));
++                    wr(s_ch[a].ppw, s_ch[a].ppw_idle);
+                     was[a] = false;
+                 }
++                for (int a = 0; a < MS4_AXES; a++) s_runn[a] = 0;
+                 if (told != -2) ptz_motion_report(0, told, -1);
+                 told = -2;
+                 moving = false;
+@@ -515,10 +542,10 @@ static void *step_thread(void *arg) {
+         bool line[2] = {false, false};
+         bool ok = true;
+         for (int a = 0; a < MS4_AXES; a++) {
+-            const Ms4Channel *c = &ms4_channels[a];
++            const Ms4Channel *c = &s_ch[a];
+             if (dir[a]) {
+                 if (!was[a]) ok &= wr(c->ppw, c->ppw_run);
+-                ok &= wr(c->intct, ms4_intct(steps[a]));
++                ok &= wr(c->intct, ms4_intct_fill(steps[a], s_tune.fill_pct));
+                 ok &= wr(c->psum, ms4_psum(steps[a], ms4_raw(a, dir[a])));
+                 line[c->vd] = true;
+                 was[a] = true;
+@@ -544,6 +571,7 @@ static void *step_thread(void *arg) {
+             for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
+             continue;
+         }
++        for (int a = 0; a < MS4_AXES; a++) s_runn[a] = dir[a] ? s_runn[a] + 1 : 0;
+         for (int a = 0; a < 2; a++) {
+             if (dir[a] && s_homed) {
+                 s_pos[a] += dir[a] * steps[a];
+@@ -561,8 +589,8 @@ static void *step_thread(void *arg) {
+     pthread_mutex_unlock(&s_mu);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (was[a]) {
+-            wr(ms4_channels[a].psum, ms4_psum(0, 0));
+-            wr(ms4_channels[a].ppw, ms4_channels[a].ppw_idle);
++            wr(s_ch[a].psum, ms4_psum(0, 0));
++            wr(s_ch[a].ppw, s_ch[a].ppw_idle);
+         }
+     }
+     if (told != -2) ptz_motion_report(0, told, -1);
+@@ -636,6 +664,8 @@ static bool m4_open(void) {
+                   key, pin);
+         }
+     }
++    load_tune();
++    for (int a = 0; a < MS4_AXES; a++) s_runn[a] = 0;
+     s_homed = false;
+     s_homing = false;
+     s_dirty = false;
+@@ -731,7 +761,7 @@ static long m4_step_ms(enum PtzVerb v, int speed) {
+     if (!ms4_verb_dirs(v, dir)) return 0;
+     int burst = 255;
+     for (int a = 0; a < MS4_AXES; a++) {
+-        if (dir[a] && ms4_channels[a].burst < burst) burst = ms4_channels[a].burst;
++        if (dir[a] && s_ch[a].burst < burst) burst = s_ch[a].burst;
+     }
+     return (MS4_VD_US / 1000 + burst - 1) / burst;
+ }
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index 898f7dc..3fd26b7 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -5,6 +5,7 @@
+ 
+ #include <stddef.h>
+ #include <stdlib.h>
++#include <ctype.h>
+ #include <string.h>
+ 
+ // Channel map of the Annke WZ500, verified by driving each channel on the
+@@ -101,3 +102,71 @@ int ms4_clamp(int pos, int dir, int want, int travel, int margin) {
+     if (room <= 0) return 0;
+     return want < room ? want : room;
+ }
++
++uint16_t ms4_intct_fill(int steps, int fill_pct) {
++    if (fill_pct < 50) fill_pct = 50;
++    if (fill_pct > 100) fill_pct = 100;
++    if (steps < 1) steps = 1;
++    long v = (long)MS4_VD_US * fill_pct / 100 / steps;
++    if (v < 1) v = 1;
++    if (v > 0xFFFF) v = 0xFFFF;
++    return (uint16_t)v;
++}
++
++void ms4_tune_defaults(Ms4Tune *t) {
++    t->fill_pct = 100;
++    t->ramp = 3;
++    for (int a = 0; a < MS4_AXES; a++) t->ch[a] = ms4_channels[a];
++}
++
++int ms4_ramp_steps(int burst, int n, int ramp) {
++    if (ramp <= 0 || n >= ramp) return burst;
++    int s = burst * (n + 1) / (ramp + 1);
++    return s < 1 ? 1 : s;
++}
++
++static const char *const axis_name[MS4_AXES] = {"pan", "tilt", "zoom", "focus"};
++
++bool ms4_tune_line(Ms4Tune *t, const char *line) {
++    while (isspace((unsigned char)*line)) line++;
++    if (!*line || *line == '#') return true;
++    char key[32];
++    size_t k = 0;
++    while (*line && *line != '=' && !isspace((unsigned char)*line) && k < sizeof key - 1)
++        key[k++] = *line++;
++    key[k] = 0;
++    while (isspace((unsigned char)*line)) line++;
++    if (*line != '=') return false;
++    line++;
++    char *end;
++    long v = strtol(line, &end, 0);
++    if (end == line) return false;
++    while (isspace((unsigned char)*end)) end++;
++    if (*end && *end != '#') return false;
++    if (!strcmp(key, "fill")) {
++        if (v < 50 || v > 100) return false;
++        t->fill_pct = (int)v;
++        return true;
++    }
++    if (!strcmp(key, "ramp")) {
++        if (v < 0 || v > 10) return false;
++        t->ramp = (int)v;
++        return true;
++    }
++    for (int a = 0; a < MS4_AXES; a++) {
++        size_t n = strlen(axis_name[a]);
++        if (strncmp(key, axis_name[a], n) || key[n] != '_') continue;
++        const char *what = key + n + 1;
++        if (!strcmp(what, "duty")) {
++            if (v < 0 || v > 255) return false;
++            t->ch[a].ppw_run = (uint16_t)(v | v << 8);
++            return true;
++        }
++        if (!strcmp(what, "speed")) {
++            if (v < 1 || v > 255) return false;
++            t->ch[a].burst = (int)v;
++            return true;
++        }
++    }
++    return false;
++}
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index f94ca79..9db639c 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -117,7 +117,42 @@ TEST clamp_keeps_off_the_stops(void) {
+     PASS();
+ }
+ 
++TEST tuning_file(void) {
++    Ms4Tune t;
++    ms4_tune_defaults(&t);
++    ASSERT_EQ(100, t.fill_pct);
++    ASSERT_EQ(0x7878, t.ch[MS4_PAN].ppw_run);
++    ASSERT(ms4_tune_line(&t, "# comment"));
++    ASSERT(ms4_tune_line(&t, ""));
++    ASSERT(ms4_tune_line(&t, "fill=90"));
++    ASSERT(ms4_tune_line(&t, " pan_duty = 0x50 "));
++    ASSERT(ms4_tune_line(&t, "tilt_speed=32"));
++    ASSERT(ms4_tune_line(&t, "ramp=5"));
++    ASSERT_EQ(90, t.fill_pct);
++    ASSERT_EQ(0x5050, t.ch[MS4_PAN].ppw_run);
++    ASSERT_EQ(32, t.ch[MS4_TILT].burst);
++    ASSERT_EQ(5, t.ramp);
++    ASSERT_FALSE(ms4_tune_line(&t, "fill=20"));
++    ASSERT_FALSE(ms4_tune_line(&t, "pan_duty=300"));
++    ASSERT_FALSE(ms4_tune_line(&t, "bogus=1"));
++    ASSERT_FALSE(ms4_tune_line(&t, "pan_speed=abc"));
++    PASS();
++}
++
++TEST ramp_and_fill(void) {
++    ASSERT_EQ(16, ms4_ramp_steps(64, 0, 3));
++    ASSERT_EQ(32, ms4_ramp_steps(64, 1, 3));
++    ASSERT_EQ(48, ms4_ramp_steps(64, 2, 3));
++    ASSERT_EQ(64, ms4_ramp_steps(64, 3, 3));
++    ASSERT_EQ(64, ms4_ramp_steps(64, 0, 0));
++    ASSERT_EQ(390, ms4_intct_fill(64, 100));
++    ASSERT_EQ(351, ms4_intct_fill(64, 90));
++    PASS();
++}
++
+ SUITE(ms419xx_suite) {
++    RUN_TEST(tuning_file);
++    RUN_TEST(ramp_and_fill);
+     RUN_TEST(clamp_keeps_off_the_stops);
+     RUN_TEST(verbs_drive_the_measured_channels);
+     RUN_TEST(vd_lines_as_measured);
+-- 
+2.43.0
+

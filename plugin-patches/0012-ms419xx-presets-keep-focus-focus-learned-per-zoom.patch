@@ -1,0 +1,412 @@
+From 42ed7aff28dffc0fb229df9202dce329f224e6b5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 12:51:11 +0000
+Subject: [PATCH 12/15] ms419xx: presets keep focus; focus learned per zoom
+
+A preset saves the focus as well, and a go-to puts it back before the
+refocus, which then starts on the crest. A preset line is now
+"n pan tilt [zoom [focus]]"; the shorter forms still load.
+
+Where focus ends up is learned per zoom, in 512-microstep bins
+(/etc/ms419xx.focus): when the zoom moves after a focus search or a hand
+on focus, that focus is recorded for the zoom being left. A focus search
+after a zoom first takes focus to the learned value for the new zoom
+(interpolated between known bins), so it does not cross the travel. Not
+after a go-to that placed focus, and not for a re-focus at the same zoom.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h |  14 +++++
+ src/act_ms419xx.c     | 141 +++++++++++++++++++++++++++++++++++++-----
+ src/ms419xx_calc.c    |  46 ++++++++++++++
+ tests/ms419xx_test.c  |  26 ++++++++
+ 4 files changed, 210 insertions(+), 17 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index 63629de..2e3f314 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -129,6 +129,20 @@ int ms4_zoom_burst(int burst, int z, int wide, int tele, int slow_pct);
+ #define MS4_IRCUT_MS 250
+ uint16_t ms4_ircut(bool night);
+ 
++// Where focus ends up for each zoom, learned from the focus searches: zoom in
++// bins of MS4_FT_BIN microsteps from the tele limit down. A sample replaces its
++// bin; a prediction interpolates between the nearest known bins on either side
++// (or takes the nearest within two bins when only one side is known).
++#define MS4_FT_BIN 512
++#define MS4_FT_BINS 40
++typedef struct Ms4FocusTable {
++    int focus[MS4_FT_BINS];
++    unsigned char known[MS4_FT_BINS];
++} Ms4FocusTable;
++int ms4_ft_bin(int zoom);                                  // -1 outside the table
++bool ms4_ft_learn(Ms4FocusTable *t, int zoom, int focus);  // true if it changed it
++bool ms4_ft_predict(const Ms4FocusTable *t, int zoom, int *focus);
++
+ // Find "\n<name> <value>" in a Prometheus text page; -1 when absent.
+ int ms4_metric(const char *page, const char *name);
+ 
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 99b6935..5c823b3 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -196,13 +196,28 @@ static void load_tune(void) {
+ #define M4_PRESET_PATH "/etc/ms419xx.presets"
+ #define M4_PRESETS 32
+ #define M4_BACKLASH 150
+-// A preset keeps the zoom too (has_zoom) when the lens was homed when it was
+-// saved; older presets have pan and tilt only.
+-static struct { bool set; bool has_zoom; int pos[3]; } s_preset[M4_PRESETS + 1];
++// A preset keeps the zoom and focus too (has_zoom, has_focus) when the lens
++// was homed when it was saved; older presets have pan and tilt, or pan, tilt
++// and zoom. A file line: "n pan tilt [zoom [focus]]".
++static struct { bool set; bool has_zoom; bool has_focus; int pos[4]; } s_preset[M4_PRESETS + 1];
+ static bool s_goto_on = false;
+-static int s_goto[3];
+-static bool s_goto_has[3];
+-static bool s_goto_zoomed = false;
++static int s_goto[4];
++static bool s_goto_has[4];
++static bool s_goto_zoomed = false;   // the go-to moves the lens: refocus after it
++
++// Focus for each zoom, learned (see ms4_ft_*), kept in M4_FT_PATH. A focus
++// search or a hand on focus makes the focus "fresh" for the zoom it is at;
++// the next zoom move records it there. s_focus_placed: a go-to has put focus
++// where a preset had it, so the next search starts there, not from the table.
++// s_af_zoom: the zoom of the last focus search, to tell a re-focus at the same
++// zoom (keep focus where it is) from one after a zoom.
++#define M4_FT_PATH "/etc/ms419xx.focus"
++static Ms4FocusTable s_ft;
++static bool s_ft_fresh = false;
++static bool s_ft_dirty = false;
++static long s_ft_saved_at = 0;
++static bool s_focus_placed = false;
++static int s_af_zoom = MS4_UNSET;
+ 
+ static void presets_load(void) {
+     memset(s_preset, 0, sizeof s_preset);
+@@ -210,15 +225,17 @@ static void presets_load(void) {
+     if (!f) return;
+     char line[96];
+     while (fgets(line, sizeof line, f)) {
+-        int n, p, t, z;
+-        int k = sscanf(line, "%d %d %d %d", &n, &p, &t, &z);
++        int n, p, t, z, fo;
++        int k = sscanf(line, "%d %d %d %d %d", &n, &p, &t, &z, &fo);
+         if (k >= 3 && n >= 1 && n <= M4_PRESETS && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
+             t <= MS4_TILT_TRAVEL) {
+             s_preset[n].set = true;
+             s_preset[n].pos[0] = p;
+             s_preset[n].pos[1] = t;
+-            s_preset[n].has_zoom = k == 4;
+-            s_preset[n].pos[2] = k == 4 ? z : 0;
++            s_preset[n].has_zoom = k >= 4;
++            s_preset[n].pos[2] = k >= 4 ? z : 0;
++            s_preset[n].has_focus = k >= 5;
++            s_preset[n].pos[3] = k >= 5 ? fo : 0;
+         }
+     }
+     fclose(f);
+@@ -229,7 +246,10 @@ static void presets_save_locked(void) {
+     if (!f) return;
+     for (int n = 1; n <= M4_PRESETS; n++) {
+         if (!s_preset[n].set) continue;
+-        if (s_preset[n].has_zoom) {
++        if (s_preset[n].has_focus) {
++            fprintf(f, "%d %d %d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1],
++                    s_preset[n].pos[2], s_preset[n].pos[3]);
++        } else if (s_preset[n].has_zoom) {
+             fprintf(f, "%d %d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1],
+                     s_preset[n].pos[2]);
+         } else {
+@@ -240,6 +260,49 @@ static void presets_save_locked(void) {
+     rename(M4_PRESET_PATH ".tmp", M4_PRESET_PATH);
+ }
+ 
++static long mono_ms(void) {
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000L + ts.tv_nsec / 1000000;
++}
++
++static void ft_load(void) {
++    memset(&s_ft, 0, sizeof s_ft);
++    FILE *f = fopen(M4_FT_PATH, "r");
++    if (!f) return;
++    int i, fo;
++    while (fscanf(f, "%d %d", &i, &fo) == 2) {
++        if (i >= 0 && i < MS4_FT_BINS) {
++            s_ft.focus[i] = fo;
++            s_ft.known[i] = 1;
++        }
++    }
++    fclose(f);
++}
++
++static void ft_save_locked(void) {
++    FILE *f = fopen(M4_FT_PATH ".tmp", "w");
++    if (!f) return;
++    for (int i = 0; i < MS4_FT_BINS; i++) {
++        if (s_ft.known[i]) fprintf(f, "%d %d\n", i, s_ft.focus[i]);
++    }
++    fclose(f);
++    rename(M4_FT_PATH ".tmp", M4_FT_PATH);
++    s_ft_dirty = false;
++    s_ft_saved_at = mono_ms();
++}
++
++// The zoom is about to move: if focus was set at this zoom (by a search or a
++// hand), that is where focus belongs for it. Under s_mu.
++static void ft_learn_locked(void) {
++    if (!s_lens_homed || !s_ft_fresh) return;
++    s_ft_fresh = false;
++    if (ms4_ft_learn(&s_ft, s_pos[MS4_ZOOM], s_pos[MS4_FOCUS])) {
++        s_ft_dirty = true;
++        log_d("ms419xx: focus %d learned for zoom %d", s_pos[MS4_FOCUS], s_pos[MS4_ZOOM]);
++    }
++}
++
+ static int travel_of(int a) { return a == MS4_PAN ? MS4_PAN_TRAVEL : MS4_TILT_TRAVEL; }
+ static int margin_of(int a) { return a == MS4_PAN ? MS4_PAN_MARGIN : MS4_TILT_MARGIN; }
+ 
+@@ -653,6 +716,11 @@ static void *step_thread(void *arg) {
+             s_goto[2] = p1 ? s_preset[1].pos[2]
+                            : s_tune.zoom_wide != MS4_UNSET ? s_tune.zoom_wide : -6000;
+             s_goto_has[2] = true;
++            if (p1 && s_preset[1].has_focus) {
++                s_goto[3] = s_preset[1].pos[3];
++                s_goto_has[3] = true;
++                s_focus_placed = true;
++            }
+             s_goto_on = true;
+             s_goto_zoomed = true;
+         }
+@@ -660,7 +728,7 @@ static void *step_thread(void *arg) {
+     while (s_run) {
+         if (s_goto_on) {
+             bool done = true;
+-            for (int a = 0; a < 3; a++) {
++            for (int a = 0; a < 4; a++) {
+                 if (!s_goto_has[a]) continue;
+                 if (a < 2 ? !s_homed : !s_lens_homed) {
+                     s_goto_has[a] = false;
+@@ -753,6 +821,7 @@ static void *step_thread(void *arg) {
+                 }
+                 continue;   // a verb may have arrived meanwhile
+             }
++            if (s_ft_dirty && mono_ms() - s_ft_saved_at > 60000) ft_save_locked();
+             if (s_af_kick) {
+                 s_af_kick = false;
+                 pthread_mutex_unlock(&s_mu);
+@@ -842,6 +911,7 @@ static void *step_thread(void *arg) {
+     }
+     pthread_cond_broadcast(&s_done_cv);
+     if (s_dirty) save_pos_locked();
++    if (s_ft_dirty) ft_save_locked();
+     pthread_mutex_unlock(&s_mu);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (was[a]) {
+@@ -924,7 +994,11 @@ static bool m4_open(void) {
+     presets_load();
+     s_goto_on = false;
+     s_goto_zoomed = false;
+-    for (int a = 0; a < 3; a++) s_goto_has[a] = false;
++    for (int a = 0; a < 4; a++) s_goto_has[a] = false;
++    s_ft_fresh = false;
++    s_focus_placed = false;
++    s_af_zoom = MS4_UNSET;
++    ft_load();
+     for (int a = 0; a < MS4_AXES; a++) s_runn[a] = 0;
+     s_homed = false;
+     s_lens_homed = false;
+@@ -981,6 +1055,11 @@ static bool arm_locked(enum PtzVerb v, int steps) {
+         s_goto_on = false;
+         s_goto_zoomed = false;
+     }
++    if (v == PTZ_TELE || v == PTZ_WIDE) {
++        ft_learn_locked();
++        s_focus_placed = false;
++    }
++    if (v == PTZ_NEAR || v == PTZ_FAR) s_ft_fresh = true;
+     bool pantilt = ptz_verb_is_pantilt(v);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (dir[a]) {
+@@ -1054,10 +1133,12 @@ static bool m4_preset(enum PtzPresetOp op, int n) {
+             s_preset[n].pos[1] = s_pos[MS4_TILT];
+             s_preset[n].has_zoom = s_lens_homed;
+             s_preset[n].pos[2] = s_pos[MS4_ZOOM];
++            s_preset[n].has_focus = s_lens_homed;
++            s_preset[n].pos[3] = s_pos[MS4_FOCUS];
+             presets_save_locked();
+             if (s_lens_homed) {
+-                log_i("ms419xx: preset %d = pan %d tilt %d zoom %d", n, s_pos[MS4_PAN],
+-                      s_pos[MS4_TILT], s_pos[MS4_ZOOM]);
++                log_i("ms419xx: preset %d = pan %d tilt %d zoom %d focus %d", n, s_pos[MS4_PAN],
++                      s_pos[MS4_TILT], s_pos[MS4_ZOOM], s_pos[MS4_FOCUS]);
+             } else {
+                 log_i("ms419xx: preset %d = pan %d tilt %d", n, s_pos[MS4_PAN], s_pos[MS4_TILT]);
+             }
+@@ -1079,12 +1160,20 @@ static bool m4_preset(enum PtzPresetOp op, int n) {
+                 s_goto_has[a] = true;
+             }
+             bool zoom = s_preset[n].has_zoom && s_lens_homed;
++            bool focus = s_preset[n].has_focus && s_lens_homed;
++            if (zoom) ft_learn_locked();   // focus as it is, for the zoom being left
+             s_goto_has[2] = zoom;
+-            s_goto_zoomed = zoom;
++            s_goto_has[3] = focus;
++            s_goto_zoomed = zoom || focus;
++            s_focus_placed = focus;
+             if (zoom) {
+                 s_dir[MS4_ZOOM] = 0;
+                 s_goto[2] = s_preset[n].pos[2];
+             }
++            if (focus) {
++                s_dir[MS4_FOCUS] = 0;
++                s_goto[3] = s_preset[n].pos[3];
++            }
+             s_goto_on = true;
+             pthread_cond_signal(&s_cv);
+             ok = true;
+@@ -1126,6 +1215,8 @@ static int m4_focus_step(int dir, int units) {
+         return 0;
+     }
+     int from = s_pos[MS4_FOCUS];
++    s_ft_fresh = true;
++    s_af_zoom = s_pos[MS4_ZOOM];
+     s_dir[MS4_FOCUS] = dir > 0 ? 1 : -1;
+     s_left[MS4_FOCUS] = n;
+     unsigned g = ++s_gen[MS4_FOCUS];
+@@ -1138,11 +1229,27 @@ static int m4_focus_step(int dir, int units) {
+     return moved / M4_FOCUS_UNIT;
+ }
+ 
+-// The reference is taken at open, on the sensor: here it only says whether it was.
++// The reference is taken at open, on the sensor; this runs at the start of every
++// focus search. After a zoom it first takes focus to where it was learned to be
++// for the new zoom, so the search starts by the crest instead of crossing the
++// travel; not after a go-to that placed focus itself, and not for a re-focus
++// at the zoom of the last search.
++#define M4_FT_SAME_ZOOM 256     // within this, the zoom has not moved
++#define M4_FT_CLOSE 40          // a prediction this close is not worth a move
+ static bool m4_focus_home(void) {
+     pthread_mutex_lock(&s_mu);
+     bool ok = s_lens_homed && !s_homing;
++    int want = 0, cur = s_pos[MS4_FOCUS], z = s_pos[MS4_ZOOM];
++    bool go = ok && !s_focus_placed &&
++              (s_af_zoom == MS4_UNSET || abs(z - s_af_zoom) > M4_FT_SAME_ZOOM) &&
++              ms4_ft_predict(&s_ft, z, &want) && abs(want - cur) > M4_FT_CLOSE;
++    s_focus_placed = false;   // used once: a later search at this zoom is a plain one
+     pthread_mutex_unlock(&s_mu);
++    if (go) {
++        log_d("ms419xx: focus %d -> %d, learned for zoom %d", cur, want, z);
++        int units = abs(want - cur) / M4_FOCUS_UNIT;
++        m4_focus_step(want > cur ? 1 : -1, units);
++    }
+     return ok;
+ }
+ 
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index 1207873..e869d9b 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -225,3 +225,49 @@ bool ms4_tune_line(Ms4Tune *t, const char *line) {
+     }
+     return false;
+ }
++
++// Bin centres: zoom = -(i * MS4_FT_BIN), i.e. bin 0 holds zoom 0 (tele) and
++// [-256, 256); bin i the zooms within MS4_FT_BIN/2 of -(i * MS4_FT_BIN).
++int ms4_ft_bin(int zoom) {
++    int i = (-zoom + MS4_FT_BIN / 2) / MS4_FT_BIN;
++    if (zoom > MS4_FT_BIN / 2 || i < 0 || i >= MS4_FT_BINS) return -1;
++    return i;
++}
++
++bool ms4_ft_learn(Ms4FocusTable *t, int zoom, int focus) {
++    int i = ms4_ft_bin(zoom);
++    if (i < 0) return false;
++    // A sample within a few microsteps of the bin's is the same answer.
++    if (t->known[i] && abs(t->focus[i] - focus) <= 4) return false;
++    t->focus[i] = focus;
++    t->known[i] = 1;
++    return true;
++}
++
++bool ms4_ft_predict(const Ms4FocusTable *t, int zoom, int *focus) {
++    int i = ms4_ft_bin(zoom);
++    if (i < 0) return false;
++    if (t->known[i]) {
++        *focus = t->focus[i];
++        return true;
++    }
++    int lo = -1, hi = -1;   // nearest known bin toward tele (lower index), toward wide
++    for (int j = i - 1; j >= 0; j--) {
++        if (t->known[j]) { lo = j; break; }
++    }
++    for (int j = i + 1; j < MS4_FT_BINS; j++) {
++        if (t->known[j]) { hi = j; break; }
++    }
++    if (lo >= 0 && hi >= 0) {
++        // linear in the zoom position between the two bin centres
++        long zl = -(long)lo * MS4_FT_BIN, zh = -(long)hi * MS4_FT_BIN;
++        *focus = (int)(t->focus[lo] + (long)(t->focus[hi] - t->focus[lo]) * (zoom - zl) / (zh - zl));
++        return true;
++    }
++    int j = lo >= 0 ? lo : hi;
++    if (j >= 0 && abs(j - i) <= 2) {
++        *focus = t->focus[j];
++        return true;
++    }
++    return false;
++}
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index 7c7d44d..12ae1e6 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -6,6 +6,8 @@
+ 
+ #include "act_ms419xx.h"
+ 
++#include <string.h>
++
+ // Raw direction bits for an upright camera: B 1 = pan right, A 0 = tilt up
+ // (measured hanging upside down, where they read the other way round),
+ // C 1 = zoom out (wide), D 1 = focus near.
+@@ -202,7 +204,31 @@ TEST pan_slows_with_zoom(void) {
+     PASS();
+ }
+ 
++TEST focus_table_learns_and_interpolates(void) {
++    Ms4FocusTable t;
++    memset(&t, 0, sizeof t);
++    int f = 0;
++    ASSERT_EQ(0, ms4_ft_bin(0));
++    ASSERT_EQ(0, ms4_ft_bin(-255));
++    ASSERT_EQ(1, ms4_ft_bin(-300));
++    ASSERT_EQ(20, ms4_ft_bin(-10300));
++    ASSERT_EQ(-1, ms4_ft_bin(600));
++    ASSERT_FALSE(ms4_ft_predict(&t, -5000, &f));
++    ASSERT(ms4_ft_learn(&t, -10240, 500));      // bin 20
++    ASSERT(ms4_ft_learn(&t, -2048, 1600));      // bin 4
++    ASSERT_FALSE(ms4_ft_learn(&t, -2050, 1602));   // same answer
++    ASSERT(ms4_ft_predict(&t, -10240, &f));
++    ASSERT_EQ(500, f);
++    ASSERT(ms4_ft_predict(&t, -6144, &f));      // half way between: 1050
++    ASSERT_EQ(1050, f);
++    ASSERT(ms4_ft_predict(&t, -1024, &f));      // two bins from bin 4: nearest
++    ASSERT_EQ(1600, f);
++    ASSERT_FALSE(ms4_ft_predict(&t, 0, &f));    // four bins from it: no guess
++    PASS();
++}
++
+ SUITE(ms419xx_suite) {
++    RUN_TEST(focus_table_learns_and_interpolates);
+     RUN_TEST(lens_limits_and_tuning);
+     RUN_TEST(lens_room_and_direction);
+     RUN_TEST(pan_slows_with_zoom);
+-- 
+2.43.0
+

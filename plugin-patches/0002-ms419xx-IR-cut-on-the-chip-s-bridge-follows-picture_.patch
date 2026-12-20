@@ -1,0 +1,318 @@
+From a4a7ddc6c7266f6b48be47fdd7059bba55690426 Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sat, 21 Nov 2026 22:35:08 +0000
+Subject: [PATCH 02/15] ms419xx: IR-cut on the chip's bridge, follows
+ picture_night; recover a reset chip
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h |  11 ++++
+ src/act_ms419xx.c     | 136 +++++++++++++++++++++++++++++++++++++++++-
+ src/ms419xx_calc.c    |  14 +++++
+ tests/ms419xx_test.c  |  20 ++++++-
+ 4 files changed, 177 insertions(+), 4 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index e3da881..4f87879 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -57,6 +57,17 @@ bool ms4_verb_dirs(enum PtzVerb v, int dir[MS4_AXES]);
+ // The raw direction bit for `axis` moving `dir` (+1/-1).
+ int ms4_raw(int axis, int dir);
+ 
++// The IR-cut filter hangs on the chip's own bridge, register 0x2C: the vendor
++// drives it with 0x6 (night: filter out) or 0x5 (day: filter in) for 250 ms and
++// then leaves 0x4 (idle). Verified on the WZ500 by the picture's colour.
++#define MS4_IRCUT_REG 0x2C
++#define MS4_IRCUT_IDLE 0x4
++#define MS4_IRCUT_MS 250
++uint16_t ms4_ircut(bool night);
++
++// Find "\n<name> <value>" in a Prometheus text page; -1 when absent.
++int ms4_metric(const char *page, const char *name);
++
+ // One SPI frame: [reg, lo, hi]. A read sets bit 6 of the address.
+ void ms4_frame(uint8_t out[3], uint8_t reg, uint16_t val, bool read);
+ 
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index c43bb5b..d7e279f 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -31,6 +31,12 @@
+ // which is the next thing to port. Until then motion.c's watchdog bounds every
+ // held move.
+ //
++// The IR-cut filter's coil is on the chip too (register 0x2C), not on GPIO
++// pads, so majestic's nightMode.irCutPin* must stay unset here -- their default
++// on this SoC (GPIO1_2/GPIO1_3) is the chip's reset line. The filter follows
++// the core's picture_night instead, read from its /metrics page every 2 s, and
++// the day/night verbs swing it by hand.
++//
+ // The pad and clock writes are this board's. They are what the vendor firmware
+ // writes at every boot and they are only made when ptz.actuator names this
+ // backend, so no other camera is touched.
+@@ -39,7 +45,13 @@
+ #include "actuator.h"
+ #include "motion.h"
+ 
++#include <majestic/af_plugin_abi.h>
++
++#include <arpa/inet.h>
+ #include <errno.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++#include <sys/time.h>
+ #include <fcntl.h>
+ #include <linux/spi/spidev.h>
+ #include <pthread.h>
+@@ -100,6 +112,15 @@ static int s_mem = -1;
+ static int s_dir[MS4_AXES];
+ static int s_left[MS4_AXES] = {-1, -1, -1, -1};
+ static unsigned s_gen[MS4_AXES];
++// IR-cut, under s_mu: what was asked (-1 nothing pending, 0 day, 1 night) and
++// what the filter was last swung to (-1 not known). s_auto_night is the core's
++// picture_night as last read, so only a change of it moves the filter.
++static int s_ircut_want = -1;
++static int s_ircut_cur = -1;
++static int s_auto_night = -1;
++
++// How often the idle thread looks at the core's night state and at the chip.
++#define M4_POLL_MS 2000
+ 
+ // ---- /dev/mem ---------------------------------------------------------------
+ 
+@@ -218,6 +239,68 @@ static bool chip_init(void) {
+     return true;
+ }
+ 
++// ---- IR-cut and housekeeping -----------------------------------------------
++
++// The core's picture_night from its own /metrics page (0 day, 1 night, -1 not
++// known). majestic moves an IR-cut filter only through GPIO pads; this one hangs
++// on the motor chip, so the filter follows the picture from here instead.
++static int core_night(void) {
++    int port = config_get_int("system", "webPort");
++    if (port <= 0 || port > 65535) port = 80;
++    int fd = socket(AF_INET, SOCK_STREAM, 0);
++    if (fd < 0) return -1;
++    struct timeval tv = {1, 0};
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
++    struct sockaddr_in sa;
++    memset(&sa, 0, sizeof sa);
++    sa.sin_family = AF_INET;
++    sa.sin_port = htons((uint16_t)port);
++    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    int night = -1;
++    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
++        static const char req[] = "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
++        if (send(fd, req, sizeof req - 1, 0) == (ssize_t)(sizeof req - 1)) {
++            // Scanned in overlapping windows: the page is tens of KiB.
++            static char buf[4096 + 128];
++            size_t keep = 0;
++            ssize_t n;
++            while (night < 0 && (n = recv(fd, buf + keep, sizeof buf - 1 - keep, 0)) > 0) {
++                buf[keep + n] = 0;
++                night = ms4_metric(buf, "picture_night");
++                size_t len = keep + (size_t)n;
++                keep = len < 127 ? len : 127;
++                memmove(buf, buf + len - keep, keep);
++            }
++        }
++    }
++    close(fd);
++    return night;
++}
++
++// Swing the filter. Blocks for MS4_IRCUT_MS; called from the stepping thread
++// with s_mu released.
++static bool ircut_drive(bool night) {
++    bool ok = wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE) && wr(MS4_IRCUT_REG, ms4_ircut(night));
++    sleep_us(MS4_IRCUT_MS * 1000L);
++    ok &= wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE);
++    log_i("ms419xx: IR-cut to %s%s", night ? "night" : "day", ok ? "" : " (SPI failed)");
++    return ok;
++}
++
++// The chip forgets everything when RSTB drops: something else driving GPIO1_3
++// (majestic's nightMode.irCutPin2 defaults to it on this SoC) resets it. Seen
++// by the first init register not reading back; then bring it up again.
++static void chip_check(void) {
++    if (rd(ms4_init_seq[0].reg) == ms4_init_seq[0].val) return;
++    log_w("ms419xx: the motor chip was reset (is another driver on GPIO1_3?); "
++          "initialising it again");
++    gpio_out(RSTB_GRP, RSTB_PIN);
++    gpio_set(RSTB_GRP, RSTB_PIN, true);
++    sleep_us(10000);
++    if (!chip_init()) log_e("ms419xx: the motor chip does not come back");
++}
++
+ // ---- stepping thread --------------------------------------------------------
+ 
+ static int report_axis(const int dir[MS4_AXES]) {
+@@ -268,11 +351,33 @@ static void *step_thread(void *arg) {
+                 pthread_mutex_lock(&s_mu);
+                 continue;   // a verb may have arrived meanwhile
+             }
+-            pthread_cond_wait(&s_cv, &s_mu);
++            if (s_ircut_want >= 0) {
++                int want = s_ircut_want;
++                s_ircut_want = -1;
++                pthread_mutex_unlock(&s_mu);
++                bool ok = ircut_drive(want);
++                pthread_mutex_lock(&s_mu);
++                s_ircut_cur = ok ? want : -1;
++                continue;
++            }
++            struct timespec until;
++            clock_gettime(CLOCK_REALTIME, &until);
++            until.tv_sec += M4_POLL_MS / 1000;
++            if (pthread_cond_timedwait(&s_cv, &s_mu, &until) == ETIMEDOUT && s_run) {
++                pthread_mutex_unlock(&s_mu);
++                chip_check();
++                int night = core_night();
++                pthread_mutex_lock(&s_mu);
++                if (night >= 0 && night != s_auto_night) {
++                    s_auto_night = night;
++                    if (night != s_ircut_cur && s_ircut_want < 0) s_ircut_want = night;
++                }
++            }
+             continue;
+         }
+         pthread_mutex_unlock(&s_mu);
+ 
++        bool first = !moving;
+         if (!moving) {
+             told = report_axis(dir);
+             if (told != -2) ptz_motion_report(1, told, -1);
+@@ -298,6 +403,18 @@ static void *step_thread(void *arg) {
+         for (int l = 0; l < 2; l++) {
+             if (line[l]) gpio_set(vd_pin[l][0], vd_pin[l][1], true);
+         }
++        if (first) {
++            // What the chip and the VD pins hold at the first pulse of a move.
++            for (int a = 0; a < MS4_AXES; a++) {
++                if (!dir[a]) continue;
++                const Ms4Channel *c = &ms4_channels[a];
++                log_i("ms419xx: axis %d psum %#04x=%#06x intct=%#06x ppw=%#06x vd%d", a, c->psum,
++                      rd(c->psum), rd(c->intct), rd(c->ppw), c->vd);
++            }
++            log_i("ms419xx: GPIO1 dir=%#04x data=%#04x (VD high), pad38=%#x pad3c=%#x",
++                  mmio_r(GPIO_DIR(1)) & 0xFF, mmio_r(GPIO_BASE(1) + 0x3FC) & 0xFF,
++                  mmio_r(0x100C0038), mmio_r(0x100C003C));
++        }
+         sleep_us(100);
+         for (int l = 0; l < 2; l++) {
+             if (line[l]) gpio_set(vd_pin[l][0], vd_pin[l][1], false);
+@@ -385,6 +502,19 @@ static bool m4_open(void) {
+         s_dir[a] = 0;
+         s_left[a] = -1;
+     }
++    for (int i = 1; i <= 2; i++) {
++        char key[16];
++        snprintf(key, sizeof key, "irCutPin%d", i);
++        int pin = config_get_int("nightMode", key);
++        if (pin == 8 + RSTB_PIN || pin == 8 + 2) {
++            log_w("ms419xx: nightMode.%s is GPIO%d, the motor chip's reset line; clear it "
++                  "-- this camera's IR-cut is on the motor chip and follows the picture by itself",
++                  key, pin);
++        }
++    }
++    s_ircut_want = -1;
++    s_ircut_cur = -1;
++    s_auto_night = -1;
+     s_run = 1;
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+@@ -445,6 +575,8 @@ static bool m4_emit(enum PtzVerb v, int speed) {
+     bool ok = true;
+     if (v == PTZ_STOP) {
+         for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
++    } else if (v == PTZ_DAY || v == PTZ_NIGHT) {
++        s_ircut_want = v == PTZ_NIGHT;
+     } else {
+         ok = arm_locked(v, -1);
+     }
+@@ -476,7 +608,7 @@ static long m4_step_ms(enum PtzVerb v, int speed) {
+ 
+ static bool m4_has(enum PtzVerb v) {
+     int dir[MS4_AXES];
+-    return ms4_verb_dirs(v, dir);
++    return v == PTZ_DAY || v == PTZ_NIGHT || ms4_verb_dirs(v, dir);
+ }
+ 
+ static const char *m4_proto_name(void) { return "ms419xx"; }
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index c755902..e1f904a 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -4,6 +4,8 @@
+ #include "act_ms419xx.h"
+ 
+ #include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
+ 
+ // Channel map of the Annke WZ500, verified by driving each channel on the
+ // camera: A tilt, B pan (block 0x20, low duty, raised while moving as the
+@@ -76,3 +78,15 @@ void ms4_frame(uint8_t out[3], uint8_t reg, uint16_t val, bool read) {
+     out[1] = read ? 0 : (uint8_t)(val & 0xFF);
+     out[2] = read ? 0 : (uint8_t)(val >> 8);
+ }
++
++uint16_t ms4_ircut(bool night) { return night ? 0x6 : 0x5; }
++
++int ms4_metric(const char *page, const char *name) {
++    size_t n = strlen(name);
++    for (const char *p = page; (p = strstr(p, name)) != NULL; p += n) {
++        if ((p == page || p[-1] == '\n') && p[n] == ' ') {
++            return atoi(p + n + 1);
++        }
++    }
++    return -1;
++}
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index f6d73e6..e5ce4db 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -50,10 +50,25 @@ TEST diagonals_drive_both_axes(void) {
+     PASS();
+ }
+ 
+-TEST no_ircut_on_this_chip(void) {
++// Day and night move no motor; they swing the IR-cut filter (0x2C).
++TEST ircut_on_the_chips_bridge(void) {
+     int d[MS4_AXES];
+     ASSERT_FALSE(ms4_verb_dirs(PTZ_DAY, d));
+     ASSERT_FALSE(ms4_verb_dirs(PTZ_NIGHT, d));
++    ASSERT_EQ(0x6, ms4_ircut(true));
++    ASSERT_EQ(0x5, ms4_ircut(false));
++    PASS();
++}
++
++TEST metrics_are_parsed(void) {
++    const char *page = "# HELP picture_night Is the picture in its night settings\n"
++                       "# TYPE picture_night gauge\n"
++                       "picture_night_x 7\n"
++                       "picture_night 1\n"
++                       "ircut_enabled 0\n";
++    ASSERT_EQ(1, ms4_metric(page, "picture_night"));
++    ASSERT_EQ(0, ms4_metric(page, "ircut_enabled"));
++    ASSERT_EQ(-1, ms4_metric(page, "absent"));
+     PASS();
+ }
+ 
+@@ -93,7 +108,8 @@ SUITE(ms419xx_suite) {
+     RUN_TEST(verbs_drive_the_measured_channels);
+     RUN_TEST(vd_lines_as_measured);
+     RUN_TEST(diagonals_drive_both_axes);
+-    RUN_TEST(no_ircut_on_this_chip);
++    RUN_TEST(ircut_on_the_chips_bridge);
++    RUN_TEST(metrics_are_parsed);
+     RUN_TEST(burst_registers);
+     RUN_TEST(spi_frames);
+     RUN_TEST(init_sequence_is_the_vendors);
+-- 
+2.43.0
+

@@ -1,0 +1,706 @@
+From 8b654fbf31b673e3b0d43547de3bc7d2f9285857 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 08:49:56 +0000
+Subject: [PATCH 09/15] ms419xx: home zoom and focus on the lens sensors; zoom
+ in presets
+
+The WZ500's lens has two photo-interrupters: zoom on GPIO3_6, focus on
+GPIO3_7, their LEDs lit while GPIO0_5 is low (the vendor numbers GPIOs
+from 1, its 31, 32 and 6). At the first open of a boot the lens homes onto
+both edges, met from the same side, before pan and tilt.
+
+From there zoom and focus positions are counted and kept with pan/tilt's
+in the tmpfs position file. Zoom stops at its tele limit (the sensor edge,
+just short of the stop) and at a wide limit once measured; focus at
+-2800 near by default. Presets keep the zoom and refocus after a go-to
+that moved it. A held pan or tilt slows linearly toward full tele
+(zoom_slow, default 35 %). New keys in ms419xx.conf: zoom_wide,
+zoom_tele, focus_near, focus_far, zoom_slow, lens_home.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h |  31 +++++
+ src/act_ms419xx.c     | 289 ++++++++++++++++++++++++++++++++++++------
+ src/ms419xx_calc.c    |  54 ++++++++
+ tests/ms419xx_test.c  |  53 ++++++++
+ 4 files changed, 385 insertions(+), 42 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index b3d2992..63629de 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -59,11 +59,23 @@ uint16_t ms4_intct_fill(int steps, int fill_pct);
+ //   ramp=0..10        bursts to reach full speed from a stand (default 3)
+ //   <axis>_duty=0..255  drive duty while moving (pan, tilt, zoom, focus)
+ //   <axis>_speed=1..255 microsteps per 25 ms at full speed
++//   zoom_wide=N, zoom_tele=N   zoom limits, microsteps from the zoom sensor
++//                     (positive toward tele); zoom_wide unset: no wide limit
++//   focus_near=N, focus_far=N  focus limits from the focus sensor (positive
++//                     toward far); default near -2800, far none
++//   zoom_slow=10..100 pan/tilt speed at full tele, percent of their speed at
++//                     the wide end (default 35)
++//   lens_home=0|1     home zoom and focus on their sensors at boot (default 1)
+ #define MS4_CONF_PATH "/etc/ms419xx.conf"
++#define MS4_UNSET (-1000000)
+ typedef struct Ms4Tune {
+     int fill_pct;
+     int ramp;
+     Ms4Channel ch[MS4_AXES];
++    int zoom_wide, zoom_tele;     // MS4_UNSET when not given
++    int focus_near, focus_far;
++    int zoom_slow;
++    int lens_home;
+ } Ms4Tune;
+ void ms4_tune_defaults(Ms4Tune *t);
+ bool ms4_tune_line(Ms4Tune *t, const char *line);
+@@ -90,6 +102,25 @@ int ms4_raw(int axis, int dir);
+ // leaving [margin, travel - margin]. 0 at a limit; `want` with no travel known.
+ int ms4_clamp(int pos, int dir, int want, int travel, int margin);
+ 
++// Zoom and focus positions are counted from their sensors: zoom grows toward
++// tele, focus toward far. A verb's direction (+1 wide / far, see pos_raw) in
++// those terms: zoom runs the other way round.
++int ms4_pos_dir(int axis, int dir);
++
++// The same for limits that may be unset (MS4_UNSET): how many of `want` steps
++// keep `pos` moving `pdir` (+1/-1, position terms) inside [lo, hi].
++int ms4_room(int pos, int pdir, int want, int lo, int hi);
++
++// Pan/tilt burst at zoom position `z`: `burst` at the wide end, `slow_pct`
++// percent of it at `tele`, linear between. With no wide limit known, the
++// wide end is taken MS4_ZOOM_SPAN below tele.
++#define MS4_ZOOM_SPAN 12000
++int ms4_zoom_burst(int burst, int z, int wide, int tele, int slow_pct);
++
++// The lens sensors (photo-interrupters) of the WZ500: zoom on GPIO3_6 (1 on the
++// wide side), focus on GPIO3_7 (1 on the far side); their LEDs light while
++// GPIO0_5 is LOW. The vendor numbers GPIOs from 1 (its 31, 32 and 6).
++
+ // The IR-cut filter hangs on the chip's own bridge, register 0x2C: the vendor
+ // drives it with 0x6 (night: filter out) or 0x5 (day: filter in) for 250 ms and
+ // then leaves 0x4 (idle). Verified on the WZ500 by the picture's colour.
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 74c11f1..1acb030 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -46,6 +46,7 @@
+ #include "actuator.h"
+ #include "motion.h"
+ 
++#include <majestic/af.h>
+ #include <majestic/af_plugin_abi.h>
+ 
+ #include <arpa/inet.h>
+@@ -98,8 +99,15 @@ static const struct { uint32_t a, v; } board_regs[] = {
+ static const int vd_pin[2][2] = {{1, 6}, {1, 7}};
+ #define RSTB_GRP 1
+ #define RSTB_PIN 3
++// GPIO0_5 lights the lens sensors' LEDs when LOW (the vendor's GPIO 6,
++// counted from 1); kept HIGH, LEDs off, except while homing the lens.
+ #define PIEN_GRP 0
+ #define PIEN_PIN 5
++// The sensors themselves: zoom on GPIO3_6 (1 on the wide side of its edge,
++// which sits a burst or two short of the tele stop), focus on GPIO3_7 (1 on
++// the far side; the edge about 3000 microsteps short of the near stop).
++#define PI_GRP 3
++static const int pi_pin[MS4_AXES] = {-1, -1, 6, 7};
+ // The long-range IR pair at the top of the WZ500 (the vendor's "whelp_neg",
+ // its GPIO 62 counted from 1): on, high, with the filter out at night. The
+ // vendor lights it only past ~7x zoom; with no zoom position yet it follows
+@@ -131,12 +139,19 @@ static int s_auto_night = -1;
+ // restored from M4_POS_PATH, which lives on tmpfs and so dies with the boot --
+ // exactly when the position stops being true.
+ #define M4_POS_PATH "/tmp/ms419xx.pos"
+-static int s_pos[2];
++// Zoom and focus, s_pos[MS4_ZOOM] and s_pos[MS4_FOCUS], are counted from their
++// sensors' edges (zoom positive toward tele, focus toward far) once
++// s_lens_homed.
++static int s_pos[MS4_AXES];
+ static bool s_homed = false;
++static bool s_lens_homed = false;
++// A focus pass to start once the stepping thread is idle (after a go-to that
++// moved the zoom, or the lens homing).
++static bool s_af_kick = false;
+ static bool s_homing = false;
+ static bool s_home_cancel = false;
+ static bool s_dirty = false;
+-static bool s_limit_said[2][2];
++static bool s_limit_said[MS4_AXES][2];
+ 
+ // The board tuning (MS4_CONF_PATH over ms4_channels), read at open.
+ static Ms4Tune s_tune;
+@@ -172,21 +187,29 @@ static void load_tune(void) {
+ #define M4_PRESET_PATH "/etc/ms419xx.presets"
+ #define M4_PRESETS 32
+ #define M4_BACKLASH 150
+-static struct { bool set; int pos[2]; } s_preset[M4_PRESETS + 1];
++// A preset keeps the zoom too (has_zoom) when the lens was homed when it was
++// saved; older presets have pan and tilt only.
++static struct { bool set; bool has_zoom; int pos[3]; } s_preset[M4_PRESETS + 1];
+ static bool s_goto_on = false;
+-static int s_goto[2];
++static int s_goto[3];
++static bool s_goto_has[3];
++static bool s_goto_zoomed = false;
+ 
+ static void presets_load(void) {
+     memset(s_preset, 0, sizeof s_preset);
+     FILE *f = fopen(M4_PRESET_PATH, "r");
+     if (!f) return;
+-    int n, p, t;
+-    while (fscanf(f, "%d %d %d", &n, &p, &t) == 3) {
+-        if (n >= 1 && n <= M4_PRESETS && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
++    char line[96];
++    while (fgets(line, sizeof line, f)) {
++        int n, p, t, z;
++        int k = sscanf(line, "%d %d %d %d", &n, &p, &t, &z);
++        if (k >= 3 && n >= 1 && n <= M4_PRESETS && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
+             t <= MS4_TILT_TRAVEL) {
+             s_preset[n].set = true;
+             s_preset[n].pos[0] = p;
+             s_preset[n].pos[1] = t;
++            s_preset[n].has_zoom = k == 4;
++            s_preset[n].pos[2] = k == 4 ? z : 0;
+         }
+     }
+     fclose(f);
+@@ -196,7 +219,13 @@ static void presets_save_locked(void) {
+     FILE *f = fopen(M4_PRESET_PATH ".tmp", "w");
+     if (!f) return;
+     for (int n = 1; n <= M4_PRESETS; n++) {
+-        if (s_preset[n].set) fprintf(f, "%d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1]);
++        if (!s_preset[n].set) continue;
++        if (s_preset[n].has_zoom) {
++            fprintf(f, "%d %d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1],
++                    s_preset[n].pos[2]);
++        } else {
++            fprintf(f, "%d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1]);
++        }
+     }
+     fclose(f);
+     rename(M4_PRESET_PATH ".tmp", M4_PRESET_PATH);
+@@ -205,6 +234,20 @@ static void presets_save_locked(void) {
+ static int travel_of(int a) { return a == MS4_PAN ? MS4_PAN_TRAVEL : MS4_TILT_TRAVEL; }
+ static int margin_of(int a) { return a == MS4_PAN ? MS4_PAN_MARGIN : MS4_TILT_MARGIN; }
+ 
++// How many of `want` steps axis `a` may take in verb direction `dir` without
++// passing its limits; `want` while its position is not known. Under s_mu.
++static int room_locked(int a, int dir, int want) {
++    if (a == MS4_PAN || a == MS4_TILT) {
++        return s_homed ? ms4_clamp(s_pos[a], dir, want, travel_of(a), margin_of(a)) : want;
++    }
++    if (!s_lens_homed) return want;
++    int pd = ms4_pos_dir(a, dir);
++    if (a == MS4_ZOOM) return ms4_room(s_pos[a], pd, want, s_tune.zoom_wide, s_tune.zoom_tele);
++    return ms4_room(s_pos[a], pd, want, s_tune.focus_near, s_tune.focus_far);
++}
++
++static const char *const axis_word[MS4_AXES] = {"pan", "tilt", "zoom", "focus"};
++
+ // How often the idle thread looks at the core's night state and at the chip.
+ #define M4_POLL_MS 2000
+ 
+@@ -243,6 +286,8 @@ static uint32_t mmio_r(uint32_t a) { volatile uint32_t *r = reg(a); return r ? *
+ static void mmio_w(uint32_t a, uint32_t v) { volatile uint32_t *r = reg(a); if (r) *r = v; }
+ 
+ static void gpio_out(int g, int pin) { mmio_w(GPIO_DIR(g), mmio_r(GPIO_DIR(g)) | (1u << pin)); }
++static void gpio_in(int g, int pin) { mmio_w(GPIO_DIR(g), mmio_r(GPIO_DIR(g)) & ~(1u << pin)); }
++static bool gpio_get(int g, int pin) { return (mmio_r(GPIO_BASE(g) + (1u << (pin + 2))) >> pin) & 1; }
+ static void gpio_set(int g, int pin, bool lvl) {
+     mmio_w(GPIO_BASE(g) + (1u << (pin + 2)), lvl ? (1u << pin) : 0);
+ }
+@@ -298,7 +343,9 @@ static bool board_up(void) {
+         gpio_out(vd_pin[l][0], vd_pin[l][1]);
+         gpio_set(vd_pin[l][0], vd_pin[l][1], false);
+     }
+-    gpio_set(PIEN_GRP, PIEN_PIN, true);
++    gpio_set(PIEN_GRP, PIEN_PIN, true);   // lens sensor LEDs off
++    gpio_in(PI_GRP, pi_pin[MS4_ZOOM]);
++    gpio_in(PI_GRP, pi_pin[MS4_FOCUS]);
+     gpio_set(RSTB_GRP, RSTB_PIN, true);
+     sleep_us(10000);
+     gpio_set(RSTB_GRP, RSTB_PIN, false);
+@@ -392,27 +439,36 @@ static void chip_check(void) {
+ 
+ // ---- position and homing ------------------------------------------------------
+ 
++// "pan tilt zoom focus lens_homed"; an older file has pan and tilt only.
+ static void save_pos_locked(void) {
+     FILE *f = fopen(M4_POS_PATH, "w");
+     if (f) {
+-        fprintf(f, "%d %d\n", s_pos[MS4_PAN], s_pos[MS4_TILT]);
++        fprintf(f, "%d %d %d %d %d\n", s_pos[MS4_PAN], s_pos[MS4_TILT], s_pos[MS4_ZOOM],
++                s_pos[MS4_FOCUS], s_lens_homed ? 1 : 0);
+         fclose(f);
+     }
+     s_dirty = false;
+ }
+ 
+-static bool restore_pos_locked(void) {
++// Sets s_pos and returns: bit 0 pan/tilt known, bit 1 zoom/focus known.
++static int restore_pos_locked(void) {
+     FILE *f = fopen(M4_POS_PATH, "r");
+-    if (!f) return false;
+-    int p = -1, t = -1;
+-    bool ok = fscanf(f, "%d %d", &p, &t) == 2 && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
+-              t <= MS4_TILT_TRAVEL;
++    if (!f) return 0;
++    int p = -1, t = -1, z = 0, fo = 0, lens = 0;
++    int k = fscanf(f, "%d %d %d %d %d", &p, &t, &z, &fo, &lens);
+     fclose(f);
+-    if (ok) {
++    int got = 0;
++    if (k >= 2 && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 && t <= MS4_TILT_TRAVEL) {
+         s_pos[MS4_PAN] = p;
+         s_pos[MS4_TILT] = t;
++        got |= 1;
+     }
+-    return ok;
++    if (k == 5 && lens == 1) {
++        s_pos[MS4_ZOOM] = z;
++        s_pos[MS4_FOCUS] = fo;
++        got |= 2;
++    }
++    return got;
+ }
+ 
+ static bool seek_wanted(void) {
+@@ -442,6 +498,77 @@ static bool drive(int a, int dir, int total) {
+     return ok && total <= 0;
+ }
+ 
++// One burst of `n` microsteps on axis `a` in verb direction `dir`, then the
++// rest of the VD period. The stepping thread only, without s_mu.
++static bool burst1(int a, int dir, int n) {
++    const Ms4Channel *c = &s_ch[a];
++    bool ok = wr(c->intct, ms4_intct_fill(n, s_tune.fill_pct));
++    ok &= wr(c->psum, ms4_psum(n, ms4_raw(a, dir)));
++    gpio_set(vd_pin[c->vd][0], vd_pin[c->vd][1], true);
++    sleep_us(100);
++    gpio_set(vd_pin[c->vd][0], vd_pin[c->vd][1], false);
++    sleep_us(MS4_VD_US - 100);
++    return ok;
++}
++
++static bool pi_read(int a) { return gpio_get(PI_GRP, pi_pin[a]); }
++
++// Find the edge of axis `a`'s sensor. `off` is the verb direction that takes
++// the sensor from 1 to 0 (zoom: tele, focus: near). Out of the 1 side at full
++// speed if need be, a little past the edge, then back onto it in small steps,
++// so the edge is always met from the same side. False if stopped or if the
++// sensor never changes (unplugged, or not this lens).
++#define M4_PI_SEEK 40000      // the whole travel of either lens group, and more
++#define M4_PI_PAST 240        // past the edge before the slow way back
++#define M4_PI_FINE 8          // microsteps per burst on the slow way back
++static bool pi_home(int a, int off) {
++    const Ms4Channel *c = &s_ch[a];
++    bool ok = wr(c->ppw, c->ppw_run);
++    int moved = 0;
++    while (ok && pi_read(a) && moved < M4_PI_SEEK && seek_wanted()) {
++        ok &= burst1(a, off, c->burst);
++        moved += c->burst;
++    }
++    bool found = ok && !pi_read(a);
++    for (int m = 0; found && m < M4_PI_PAST && seek_wanted(); m += c->burst) {
++        ok &= burst1(a, off, c->burst);
++    }
++    moved = 0;
++    while (found && ok && !pi_read(a) && moved < M4_PI_SEEK && seek_wanted()) {
++        ok &= burst1(a, -off, M4_PI_FINE);
++        moved += M4_PI_FINE;
++    }
++    found = found && ok && pi_read(a);
++    wr(c->psum, ms4_psum(0, 0));
++    wr(c->ppw, c->ppw_idle);
++    return found;
++}
++
++// Zoom and focus onto their sensors' edges: position 0 for both. Called
++// without s_mu. True when both were found.
++static bool lens_home(void) {
++    log_i("ms419xx: homing zoom and focus on their sensors");
++    gpio_out(PIEN_GRP, PIEN_PIN);
++    gpio_set(PIEN_GRP, PIEN_PIN, false);   // LEDs on
++    sleep_us(200000);                      // as the vendor waits before reading
++    bool z = pi_home(MS4_ZOOM, -1);        // tele takes the zoom sensor to 0
++    bool f = z && pi_home(MS4_FOCUS, -1);  // near takes the focus sensor to 0
++    gpio_set(PIEN_GRP, PIEN_PIN, true);
++    pthread_mutex_lock(&s_mu);
++    if (z && f) {
++        s_pos[MS4_ZOOM] = 0;
++        s_pos[MS4_FOCUS] = 0;
++        s_lens_homed = true;
++        s_dirty = true;
++        log_i("ms419xx: zoom and focus homed");
++    } else {
++        log_w("ms419xx: %s sensor not found%s; zoom and focus run without limits or presets",
++              z ? "focus" : "zoom", s_home_cancel ? " (stopped)" : "");
++    }
++    pthread_mutex_unlock(&s_mu);
++    return z && f;
++}
++
+ // Into the left and lower stops, past the whole travel (the motor slips
+ // against the stop, as the vendor's own self-check at boot does), then to the
+ // middle. Called without s_mu.
+@@ -461,6 +588,7 @@ static void home(void) {
+         bool p1 = s_preset[1].set;
+         s_goto[0] = p1 ? s_preset[1].pos[0] : MS4_PAN_TRAVEL / 2;
+         s_goto[1] = p1 ? s_preset[1].pos[1] : MS4_TILT_TRAVEL / 2;
++        s_goto_has[0] = s_goto_has[1] = true;
+         s_goto_on = true;
+         log_i("ms419xx: homed; going to %s", p1 ? "preset 1" : "the middle");
+     } else {
+@@ -488,36 +616,70 @@ static void *step_thread(void *arg) {
+     bool was[MS4_AXES] = {false};
+     int told = -2;
+     pthread_mutex_lock(&s_mu);
+-    if (restore_pos_locked()) {
++    int kept = restore_pos_locked();
++    if (kept & 1) {
+         s_homed = true;
+         log_i("ms419xx: position pan %d tilt %d kept from this boot", s_pos[MS4_PAN],
+               s_pos[MS4_TILT]);
+-    } else {
++    }
++    if (kept & 2) {
++        s_lens_homed = true;
++        log_i("ms419xx: zoom %d focus %d kept from this boot", s_pos[MS4_ZOOM],
++              s_pos[MS4_FOCUS]);
++    }
++    bool need_lens = !(kept & 2) && s_tune.lens_home;
++    if (!(kept & 1) || need_lens) {
+         s_homing = true;
+         s_home_cancel = false;
+         pthread_mutex_unlock(&s_mu);
+-        home();
++        bool lens = need_lens && lens_home();
++        if (!(kept & 1)) home();
+         pthread_mutex_lock(&s_mu);
+         s_homing = false;
+         for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;   // nothing armed during the seek
++        if (lens) {
++            // The lens sits by its tele stop now: out to preset 1's zoom, the
++            // wide limit, or a middling zoom, and focus from there.
++            bool p1 = s_preset[1].set && s_preset[1].has_zoom;
++            s_goto[2] = p1 ? s_preset[1].pos[2]
++                           : s_tune.zoom_wide != MS4_UNSET ? s_tune.zoom_wide : -6000;
++            s_goto_has[2] = true;
++            s_goto_on = true;
++            s_goto_zoomed = true;
++        }
+     }
+     while (s_run) {
+         if (s_goto_on) {
+             bool done = true;
+-            for (int a = 0; a < 2; a++) {
++            for (int a = 0; a < 3; a++) {
++                if (!s_goto_has[a]) continue;
++                if (a < 2 ? !s_homed : !s_lens_homed) {
++                    s_goto_has[a] = false;
++                    continue;
++                }
+                 if (s_dir[a]) {
+                     done = false;   // a leg is still running
+                     continue;
+                 }
++                // In position terms: up the count is the last way in, so gear
++                // slack sits the same way every time (zoom: toward tele).
+                 int diff = s_goto[a] - s_pos[a];
+-                int d = diff > 0 ? 1 : -1;
+-                if (!diff || !ms4_clamp(s_pos[a], d, 1, travel_of(a), margin_of(a))) continue;
++                int pd = diff > 0 ? 1 : -1;
++                int d = ms4_pos_dir(a, pd);
++                if (!diff || !room_locked(a, d, 1)) {
++                    s_goto_has[a] = false;
++                    continue;
++                }
+                 s_dir[a] = d;
+-                s_left[a] = d > 0 ? diff : -diff + M4_BACKLASH;   // down: overshoot, come back up
++                s_left[a] = pd > 0 ? diff : -diff + M4_BACKLASH;   // down: overshoot, come back up
+                 s_gen[a]++;
+                 done = false;
+             }
+-            if (done) s_goto_on = false;
++            if (done) {
++                s_goto_on = false;
++                if (s_goto_zoomed) s_af_kick = true;
++                s_goto_zoomed = false;
++            }
+         }
+         int dir[MS4_AXES], steps[MS4_AXES];
+         unsigned gen[MS4_AXES];
+@@ -527,17 +689,23 @@ static void *step_thread(void *arg) {
+             gen[a] = s_gen[a];
+             steps[a] = 0;
+             if (!dir[a]) continue;
+-            steps[a] = ms4_ramp_steps(s_ch[a].burst, s_runn[a], s_tune.ramp);
++            int burst = s_ch[a].burst;
++            // A held pan or tilt slows as the zoom closes in, so the picture
++            // moves at about the same pace; a go-to keeps its speed.
++            if ((a == MS4_PAN || a == MS4_TILT) && s_lens_homed && !s_goto_on) {
++                burst = ms4_zoom_burst(burst, s_pos[MS4_ZOOM], s_tune.zoom_wide,
++                                       s_tune.zoom_tele, s_tune.zoom_slow);
++            }
++            steps[a] = ms4_ramp_steps(burst, s_runn[a], s_tune.ramp);
+             if (s_left[a] >= 0 && steps[a] > s_left[a]) steps[a] = s_left[a];
+-            if ((a == MS4_PAN || a == MS4_TILT) && s_homed) {
+-                steps[a] = ms4_clamp(s_pos[a], dir[a], steps[a], travel_of(a), margin_of(a));
+-                bool *said = &s_limit_said[a][dir[a] > 0];
+-                if (steps[a] <= 0 && !*said) {
+-                    log_i("ms419xx: %s at its limit", a == MS4_PAN ? "pan" : "tilt");
+-                    *said = true;
+-                } else if (steps[a] > 0) {
+-                    s_limit_said[a][dir[a] < 0] = false;
+-                }
++            int want = steps[a];
++            steps[a] = room_locked(a, dir[a], want);
++            bool *said = &s_limit_said[a][dir[a] > 0];
++            if (steps[a] < want && !*said) {
++                log_i("ms419xx: %s at its limit (%d)", axis_word[a], s_pos[a]);
++                *said = true;
++            } else if (steps[a] == want) {
++                s_limit_said[a][dir[a] > 0] = false;
+             }
+             if (steps[a] <= 0) {
+                 s_dir[a] = dir[a] = 0;
+@@ -561,11 +729,24 @@ static void *step_thread(void *arg) {
+                 pthread_mutex_lock(&s_mu);
+                 if (s_dirty) {
+                     save_pos_locked();
+-                    log_i("ms419xx: pan at %d of %d, tilt at %d of %d", s_pos[MS4_PAN],
+-                          MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL);
++                    if (s_lens_homed) {
++                        log_i("ms419xx: pan at %d of %d, tilt at %d of %d, zoom %d, focus %d",
++                              s_pos[MS4_PAN], MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL,
++                              s_pos[MS4_ZOOM], s_pos[MS4_FOCUS]);
++                    } else {
++                        log_i("ms419xx: pan at %d of %d, tilt at %d of %d", s_pos[MS4_PAN],
++                              MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL);
++                    }
+                 }
+                 continue;   // a verb may have arrived meanwhile
+             }
++            if (s_af_kick) {
++                s_af_kick = false;
++                pthread_mutex_unlock(&s_mu);
++                af_trigger(true);   // may drive focus through emit: s_mu is free
++                pthread_mutex_lock(&s_mu);
++                continue;
++            }
+             if (s_ircut_want >= 0) {
+                 int want = s_ircut_want;
+                 s_ircut_want = -1;
+@@ -630,9 +811,9 @@ static void *step_thread(void *arg) {
+             continue;
+         }
+         for (int a = 0; a < MS4_AXES; a++) s_runn[a] = dir[a] ? s_runn[a] + 1 : 0;
+-        for (int a = 0; a < 2; a++) {
+-            if (dir[a] && s_homed) {
+-                s_pos[a] += dir[a] * steps[a];
++        for (int a = 0; a < MS4_AXES; a++) {
++            if (dir[a] && (a < 2 ? s_homed : s_lens_homed)) {
++                s_pos[a] += ms4_pos_dir(a, dir[a]) * steps[a];
+                 s_dirty = true;
+             }
+         }
+@@ -725,8 +906,12 @@ static bool m4_open(void) {
+     load_tune();
+     presets_load();
+     s_goto_on = false;
++    s_goto_zoomed = false;
++    for (int a = 0; a < 3; a++) s_goto_has[a] = false;
+     for (int a = 0; a < MS4_AXES; a++) s_runn[a] = 0;
+     s_homed = false;
++    s_lens_homed = false;
++    s_af_kick = false;
+     s_homing = false;
+     s_dirty = false;
+     s_ircut_want = -1;
+@@ -772,7 +957,12 @@ static void m4_close(void) {
+ static bool arm_locked(enum PtzVerb v, int steps) {
+     int dir[MS4_AXES];
+     if (!ms4_verb_dirs(v, dir)) return false;
+-    if (ptz_verb_is_pantilt(v)) s_goto_on = false;   // a manual move replaces a go-to
++    // A manual pan, tilt or zoom replaces a go-to; a focus move (the focus
++    // search, or a hand) leaves it running.
++    if (ptz_verb_is_pantilt(v) || v == PTZ_TELE || v == PTZ_WIDE) {
++        s_goto_on = false;
++        s_goto_zoomed = false;
++    }
+     bool pantilt = ptz_verb_is_pantilt(v);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (dir[a]) {
+@@ -844,8 +1034,15 @@ static bool m4_preset(enum PtzPresetOp op, int n) {
+             s_preset[n].set = true;
+             s_preset[n].pos[0] = s_pos[MS4_PAN];
+             s_preset[n].pos[1] = s_pos[MS4_TILT];
++            s_preset[n].has_zoom = s_lens_homed;
++            s_preset[n].pos[2] = s_pos[MS4_ZOOM];
+             presets_save_locked();
+-            log_i("ms419xx: preset %d = pan %d tilt %d", n, s_pos[MS4_PAN], s_pos[MS4_TILT]);
++            if (s_lens_homed) {
++                log_i("ms419xx: preset %d = pan %d tilt %d zoom %d", n, s_pos[MS4_PAN],
++                      s_pos[MS4_TILT], s_pos[MS4_ZOOM]);
++            } else {
++                log_i("ms419xx: preset %d = pan %d tilt %d", n, s_pos[MS4_PAN], s_pos[MS4_TILT]);
++            }
+             ok = true;
+         }
+         break;
+@@ -861,6 +1058,14 @@ static bool m4_preset(enum PtzPresetOp op, int n) {
+             for (int a = 0; a < 2; a++) {
+                 s_dir[a] = 0;
+                 s_goto[a] = s_preset[n].pos[a];
++                s_goto_has[a] = true;
++            }
++            bool zoom = s_preset[n].has_zoom && s_lens_homed;
++            s_goto_has[2] = zoom;
++            s_goto_zoomed = zoom;
++            if (zoom) {
++                s_dir[MS4_ZOOM] = 0;
++                s_goto[2] = s_preset[n].pos[2];
+             }
+             s_goto_on = true;
+             pthread_cond_signal(&s_cv);
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index 47e2eb9..1207873 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -118,6 +118,38 @@ void ms4_tune_defaults(Ms4Tune *t) {
+     t->fill_pct = 100;
+     t->ramp = 3;
+     for (int a = 0; a < MS4_AXES; a++) t->ch[a] = ms4_channels[a];
++    // Tele stops at the zoom sensor's edge: on the WZ500 the gear meets its
++    // tele stop within a burst or two past it. No wide limit until measured.
++    t->zoom_wide = MS4_UNSET;
++    t->zoom_tele = 0;
++    // Focus meets its near stop 2900-3300 microsteps past its sensor's edge.
++    t->focus_near = -2800;
++    t->focus_far = MS4_UNSET;
++    t->zoom_slow = 35;
++    t->lens_home = 1;
++}
++
++int ms4_pos_dir(int axis, int dir) { return axis == MS4_ZOOM ? -dir : dir; }
++
++int ms4_room(int pos, int pdir, int want, int lo, int hi) {
++    if (want <= 0) return 0;
++    int lim = pdir > 0 ? hi : lo;
++    if (lim == MS4_UNSET) return want;
++    int room = pdir > 0 ? lim - pos : pos - lim;
++    if (room <= 0) return 0;
++    return want < room ? want : room;
++}
++
++int ms4_zoom_burst(int burst, int z, int wide, int tele, int slow_pct) {
++    if (slow_pct >= 100 || tele == MS4_UNSET) return burst;
++    if (wide == MS4_UNSET || wide >= tele) wide = tele - MS4_ZOOM_SPAN;
++    long span = (long)tele - wide;
++    long into = (long)z - wide;   // 0 at the wide end, span at tele
++    if (into < 0) into = 0;
++    if (into > span) into = span;
++    long pct = 100 - (100 - slow_pct) * into / span;
++    int b = (int)(burst * pct / 100);
++    return b < 1 ? 1 : b;
+ }
+ 
+ int ms4_ramp_steps(int burst, int n, int ramp) {
+@@ -154,6 +186,28 @@ bool ms4_tune_line(Ms4Tune *t, const char *line) {
+         t->ramp = (int)v;
+         return true;
+     }
++    if (!strcmp(key, "zoom_slow")) {
++        if (v < 10 || v > 100) return false;
++        t->zoom_slow = (int)v;
++        return true;
++    }
++    if (!strcmp(key, "lens_home")) {
++        if (v != 0 && v != 1) return false;
++        t->lens_home = (int)v;
++        return true;
++    }
++    static const struct { const char *k; size_t off; } lims[] = {
++        {"zoom_wide", offsetof(Ms4Tune, zoom_wide)},
++        {"zoom_tele", offsetof(Ms4Tune, zoom_tele)},
++        {"focus_near", offsetof(Ms4Tune, focus_near)},
++        {"focus_far", offsetof(Ms4Tune, focus_far)},
++    };
++    for (size_t i = 0; i < sizeof lims / sizeof *lims; i++) {
++        if (strcmp(key, lims[i].k)) continue;
++        if (v < -200000 || v > 200000) return false;
++        *(int *)((char *)t + lims[i].off) = (int)v;
++        return true;
++    }
+     for (int a = 0; a < MS4_AXES; a++) {
+         size_t n = strlen(axis_name[a]);
+         if (strncmp(key, axis_name[a], n) || key[n] != '_') continue;
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index 3cdd1a2..7c7d44d 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -152,7 +152,60 @@ TEST ramp_and_fill(void) {
+     PASS();
+ }
+ 
++TEST lens_limits_and_tuning(void) {
++    Ms4Tune t;
++    ms4_tune_defaults(&t);
++    ASSERT_EQ(MS4_UNSET, t.zoom_wide);
++    ASSERT_EQ(0, t.zoom_tele);
++    ASSERT_EQ(35, t.zoom_slow);
++    ASSERT_EQ(1, t.lens_home);
++    ASSERT(ms4_tune_line(&t, "zoom_wide=-9500"));
++    ASSERT(ms4_tune_line(&t, "zoom_tele = -200"));
++    ASSERT(ms4_tune_line(&t, "focus_far=3000"));
++    ASSERT(ms4_tune_line(&t, "zoom_slow=50"));
++    ASSERT(ms4_tune_line(&t, "lens_home=0"));
++    ASSERT_EQ(-9500, t.zoom_wide);
++    ASSERT_EQ(-200, t.zoom_tele);
++    ASSERT_EQ(3000, t.focus_far);
++    ASSERT_EQ(-2800, t.focus_near);
++    ASSERT_EQ(50, t.zoom_slow);
++    ASSERT_EQ(0, t.lens_home);
++    ASSERT_FALSE(ms4_tune_line(&t, "zoom_slow=5"));
++    ASSERT_FALSE(ms4_tune_line(&t, "lens_home=2"));
++    ASSERT_FALSE(ms4_tune_line(&t, "zoom_wide=-9999999"));
++    PASS();
++}
++
++TEST lens_room_and_direction(void) {
++    // zoom position grows toward tele; the WIDE verb (+1) lowers it
++    ASSERT_EQ(-1, ms4_pos_dir(MS4_ZOOM, 1));
++    ASSERT_EQ(1, ms4_pos_dir(MS4_FOCUS, 1));
++    ASSERT_EQ(1, ms4_pos_dir(MS4_PAN, 1));
++    ASSERT_EQ(48, ms4_room(-1000, 1, 48, MS4_UNSET, 0));
++    ASSERT_EQ(30, ms4_room(-30, 1, 48, MS4_UNSET, 0));
++    ASSERT_EQ(0, ms4_room(0, 1, 48, MS4_UNSET, 0));
++    ASSERT_EQ(48, ms4_room(0, -1, 48, MS4_UNSET, 0));     // no wide limit
++    ASSERT_EQ(10, ms4_room(-9490, -1, 48, -9500, 0));
++    ASSERT_EQ(0, ms4_room(-9600, -1, 48, -9500, 0));
++    ASSERT_EQ(48, ms4_room(5000, 1, 48, MS4_UNSET, MS4_UNSET));
++    PASS();
++}
++
++TEST pan_slows_with_zoom(void) {
++    ASSERT_EQ(64, ms4_zoom_burst(64, -12000, -12000, 0, 35));   // wide end
++    ASSERT_EQ(22, ms4_zoom_burst(64, 0, -12000, 0, 35));        // tele: 35 %
++    ASSERT_EQ(43, ms4_zoom_burst(64, -6000, -12000, 0, 35));    // half way
++    ASSERT_EQ(64, ms4_zoom_burst(64, -20000, -12000, 0, 35));   // past wide
++    ASSERT_EQ(22, ms4_zoom_burst(64, 500, MS4_UNSET, 0, 35));   // span guessed
++    ASSERT_EQ(64, ms4_zoom_burst(64, 0, -12000, 0, 100));
++    ASSERT_EQ(1, ms4_zoom_burst(2, 0, -12000, 0, 10));
++    PASS();
++}
++
+ SUITE(ms419xx_suite) {
++    RUN_TEST(lens_limits_and_tuning);
++    RUN_TEST(lens_room_and_direction);
++    RUN_TEST(pan_slows_with_zoom);
+     RUN_TEST(tuning_file);
+     RUN_TEST(ramp_and_fill);
+     RUN_TEST(clamp_keeps_off_the_stops);
+-- 
+2.43.0
+

@@ -1,0 +1,198 @@
+From 1a29ffcfce8312ed5ffb4c0e8f73e9a207b13816 Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sun, 22 Nov 2026 09:59:33 +0000
+Subject: [PATCH 07/15] ms419xx: presets, approached from one side; home to
+ preset 1
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 119 +++++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 112 insertions(+), 7 deletions(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index aab02f3..74c11f1 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -164,6 +164,44 @@ static void load_tune(void) {
+           s_ch[3].ppw_run & 0xFF);
+ }
+ 
++// Presets: pan/tilt positions, kept across reboots in M4_PRESET_PATH (on the
++// overlay). Measured from the homed origin, so they hold while the homing
++// does. A go-to arrives from below on each axis (overshooting by
++// M4_BACKLASH first when it has to come down), so gear slack sits the same
++// way every time and a preset lands where it was saved.
++#define M4_PRESET_PATH "/etc/ms419xx.presets"
++#define M4_PRESETS 32
++#define M4_BACKLASH 150
++static struct { bool set; int pos[2]; } s_preset[M4_PRESETS + 1];
++static bool s_goto_on = false;
++static int s_goto[2];
++
++static void presets_load(void) {
++    memset(s_preset, 0, sizeof s_preset);
++    FILE *f = fopen(M4_PRESET_PATH, "r");
++    if (!f) return;
++    int n, p, t;
++    while (fscanf(f, "%d %d %d", &n, &p, &t) == 3) {
++        if (n >= 1 && n <= M4_PRESETS && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
++            t <= MS4_TILT_TRAVEL) {
++            s_preset[n].set = true;
++            s_preset[n].pos[0] = p;
++            s_preset[n].pos[1] = t;
++        }
++    }
++    fclose(f);
++}
++
++static void presets_save_locked(void) {
++    FILE *f = fopen(M4_PRESET_PATH ".tmp", "w");
++    if (!f) return;
++    for (int n = 1; n <= M4_PRESETS; n++) {
++        if (s_preset[n].set) fprintf(f, "%d %d %d\n", n, s_preset[n].pos[0], s_preset[n].pos[1]);
++    }
++    fclose(f);
++    rename(M4_PRESET_PATH ".tmp", M4_PRESET_PATH);
++}
++
+ static int travel_of(int a) { return a == MS4_PAN ? MS4_PAN_TRAVEL : MS4_TILT_TRAVEL; }
+ static int margin_of(int a) { return a == MS4_PAN ? MS4_PAN_MARGIN : MS4_TILT_MARGIN; }
+ 
+@@ -411,17 +449,20 @@ static void home(void) {
+     log_i("ms419xx: homing pan (%d) and tilt (%d)", MS4_PAN_TRAVEL, MS4_TILT_TRAVEL);
+     ptz_motion_report(1, -1, -1);
+     bool ok = drive(MS4_PAN, -1, MS4_PAN_TRAVEL + MS4_PAN_TRAVEL / 10) &&
+-              drive(MS4_TILT, -1, MS4_TILT_TRAVEL + MS4_TILT_TRAVEL / 10) &&
+-              drive(MS4_PAN, 1, MS4_PAN_TRAVEL / 2) &&
+-              drive(MS4_TILT, 1, MS4_TILT_TRAVEL / 2);
++              drive(MS4_TILT, -1, MS4_TILT_TRAVEL + MS4_TILT_TRAVEL / 10);
+     ptz_motion_report(0, -1, -1);
+     pthread_mutex_lock(&s_mu);
+     if (ok) {
+-        s_pos[MS4_PAN] = MS4_PAN_TRAVEL / 2;
+-        s_pos[MS4_TILT] = MS4_TILT_TRAVEL / 2;
++        s_pos[MS4_PAN] = 0;
++        s_pos[MS4_TILT] = 0;
+         s_homed = true;
+-        save_pos_locked();
+-        log_i("ms419xx: homed, centred at pan %d tilt %d", s_pos[MS4_PAN], s_pos[MS4_TILT]);
++        // Then to preset 1 if there is one, else the middle -- by the go-to,
++        // so it arrives from the same side as any preset.
++        bool p1 = s_preset[1].set;
++        s_goto[0] = p1 ? s_preset[1].pos[0] : MS4_PAN_TRAVEL / 2;
++        s_goto[1] = p1 ? s_preset[1].pos[1] : MS4_TILT_TRAVEL / 2;
++        s_goto_on = true;
++        log_i("ms419xx: homed; going to %s", p1 ? "preset 1" : "the middle");
+     } else {
+         log_w("ms419xx: homing did not finish%s; pan/tilt run without limits until "
+               "majestic restarts", s_home_cancel ? " (stopped)" : "");
+@@ -461,6 +502,23 @@ static void *step_thread(void *arg) {
+         for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;   // nothing armed during the seek
+     }
+     while (s_run) {
++        if (s_goto_on) {
++            bool done = true;
++            for (int a = 0; a < 2; a++) {
++                if (s_dir[a]) {
++                    done = false;   // a leg is still running
++                    continue;
++                }
++                int diff = s_goto[a] - s_pos[a];
++                int d = diff > 0 ? 1 : -1;
++                if (!diff || !ms4_clamp(s_pos[a], d, 1, travel_of(a), margin_of(a))) continue;
++                s_dir[a] = d;
++                s_left[a] = d > 0 ? diff : -diff + M4_BACKLASH;   // down: overshoot, come back up
++                s_gen[a]++;
++                done = false;
++            }
++            if (done) s_goto_on = false;
++        }
+         int dir[MS4_AXES], steps[MS4_AXES];
+         unsigned gen[MS4_AXES];
+         bool any = false;
+@@ -665,6 +723,8 @@ static bool m4_open(void) {
+         }
+     }
+     load_tune();
++    presets_load();
++    s_goto_on = false;
+     for (int a = 0; a < MS4_AXES; a++) s_runn[a] = 0;
+     s_homed = false;
+     s_homing = false;
+@@ -712,6 +772,7 @@ static void m4_close(void) {
+ static bool arm_locked(enum PtzVerb v, int steps) {
+     int dir[MS4_AXES];
+     if (!ms4_verb_dirs(v, dir)) return false;
++    if (ptz_verb_is_pantilt(v)) s_goto_on = false;   // a manual move replaces a go-to
+     bool pantilt = ptz_verb_is_pantilt(v);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (dir[a]) {
+@@ -732,6 +793,7 @@ static bool m4_emit(enum PtzVerb v, int speed) {
+     bool ok = true;
+     if (v == PTZ_STOP) {
+         for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
++        s_goto_on = false;
+         if (s_homing) s_home_cancel = true;
+     } else if (v == PTZ_DAY || v == PTZ_NIGHT) {
+         s_ircut_want = v == PTZ_NIGHT;
+@@ -771,6 +833,47 @@ static bool m4_has(enum PtzVerb v) {
+     return v == PTZ_DAY || v == PTZ_NIGHT || ms4_verb_dirs(v, dir);
+ }
+ 
++// Called by motion.c under its own lock: records and returns, never blocks.
++static bool m4_preset(enum PtzPresetOp op, int n) {
++    if (n < 1 || n > M4_PRESETS) return false;
++    pthread_mutex_lock(&s_mu);
++    bool ok = false;
++    switch (op) {
++    case PTZ_PRESET_SET:
++        if (s_homed && !s_homing) {
++            s_preset[n].set = true;
++            s_preset[n].pos[0] = s_pos[MS4_PAN];
++            s_preset[n].pos[1] = s_pos[MS4_TILT];
++            presets_save_locked();
++            log_i("ms419xx: preset %d = pan %d tilt %d", n, s_pos[MS4_PAN], s_pos[MS4_TILT]);
++            ok = true;
++        }
++        break;
++    case PTZ_PRESET_CLEAR:
++        if (s_preset[n].set) {
++            s_preset[n].set = false;
++            presets_save_locked();
++        }
++        ok = true;
++        break;
++    case PTZ_PRESET_GO:
++        if (s_homed && !s_homing && s_preset[n].set) {
++            for (int a = 0; a < 2; a++) {
++                s_dir[a] = 0;
++                s_goto[a] = s_preset[n].pos[a];
++            }
++            s_goto_on = true;
++            pthread_cond_signal(&s_cv);
++            ok = true;
++        }
++        break;
++    }
++    pthread_mutex_unlock(&s_mu);
++    return ok;
++}
++
++static bool m4_has_presets(void) { return true; }
++
+ static const char *m4_proto_name(void) { return "ms419xx"; }
+ static bool m4_wake_noop(void) { return true; }
+ static int m4_fd_none(void) { return -1; }
+@@ -786,6 +889,8 @@ const Actuator act_ms419xx = {
+     .move_steps = m4_move_steps,
+     .step_ms = m4_step_ms,
+     .has = m4_has,
++    .preset = m4_preset,
++    .has_presets = m4_has_presets,
+     .wake_blob = m4_wake_noop,
+     .wake = m4_wake_noop,
+     .fd = m4_fd_none,
+-- 
+2.43.0
+

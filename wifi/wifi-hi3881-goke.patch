@@ -1,0 +1,130 @@
+diff --git a/driver/oal/oal_sdio_host.c b/driver/oal/oal_sdio_host.c
+index d06bdc3..e642e86 100644
+--- a/driver/oal/oal_sdio_host.c
++++ b/driver/oal/oal_sdio_host.c
+@@ -35,8 +35,8 @@
+ #endif
+ #endif
+ 
+-#include <mach/jzmmc.h>
+-#include <soc/gpio.h>
++extern int bsp_sdio_rescan(int slot);
++
+ 
+ 
+ #ifdef __cplusplus
+@@ -2116,7 +2116,7 @@ hi_void sdio_card_detect_change(hi_s32 val)
+ {
+ #if (_PRE_OS_VERSION_LINUX == _PRE_OS_VERSION)
+     //hisi_sdio_rescan(val);
+-    jzmmc_manual_detect(1, 1);
++    bsp_sdio_rescan(val);
+ #else
+     hi_s32 ret = hisi_sdio_rescan(val);
+     if (ret != HI_ERR_SUCCESS) {
+diff --git a/driver/oal/oal_util.h b/driver/oal/oal_util.h
+index cb47fe6..48dc7e3 100644
+--- a/driver/oal/oal_util.h
++++ b/driver/oal/oal_util.h
+@@ -115,7 +115,7 @@ static inline hi_char *hi_strrchr(const hi_char *file, hi_char c)
+ #define oal_abs_sub(a, b)               (((a) > (b)) ? ((a) - (b)) : ((b) - (a)))
+ 
+ #define kernel_version(a, b, c)      (((a)<<16) | ((b)<<8) | (c))
+-#define LINUX_VERSION_CODE          kernel_version(3, 10, 0)
++#include <linux/version.h>
+ 
+ #if (_PRE_OS_VERSION_LINUX == _PRE_OS_VERSION)
+ /* Works only for digits and letters, but small and fast */
+diff --git a/driver/oal/plat_pm_wlan.c b/driver/oal/plat_pm_wlan.c
+index c70b6de..f6ecd4b 100644
+--- a/driver/oal/plat_pm_wlan.c
++++ b/driver/oal/plat_pm_wlan.c
+@@ -78,6 +78,12 @@ wlan_pm_callback_stru     g_wlan_pm_callback = {
+ 
+ int g_wk_fail_process_pid = 0;  /* 由应用层注册处理唤醒device失败时的进程ID */
+ hi_wifi_wkup_fail_cb g_wkup_fail_cb = NULL;
++/* Goke/OpenIPC: the board has no device-to-host wake line, and with the
++ * platform sleep on the device misses or delays events (station queries time
++ * out, ping jumps). Off unless plat_pm=1 is given to insmod. */
++static int plat_pm = 0;
++module_param(plat_pm, int, 0644);
++MODULE_PARM_DESC(plat_pm, "let the Hi3881 sleep when idle (default 0)");
+ oal_bool_enum_uint8 g_wlan_pm_switch = 0; /* 1131C-debug */
+ oal_atomic g_wakeup_dev_wait_ack;
+ oal_atomic g_dev_sleep_wait_ack;
+@@ -266,6 +272,9 @@ hi_void wlan_pm_wkfail_send_sig(void)
+ *****************************************************************************/
+ hi_u32 hi_wifi_plat_pm_enable(hi_void)
+ {
++    if (!plat_pm) {
++        return HI_SUCCESS;
++    }
+ #ifndef _PRE_FEATURE_NO_GPIO
+     if (!g_wlan_pm_switch) {
+         return HI_SUCCESS;
+diff --git a/driver/wal/wal_cfg80211.c b/driver/wal/wal_cfg80211.c
+index d233f1a..e4eafcf 100644
+--- a/driver/wal/wal_cfg80211.c
++++ b/driver/wal/wal_cfg80211.c
+@@ -1057,7 +1057,7 @@ static hi_s32 wal_cfg80211_change_station(oal_wiphy_stru *wiphy, oal_net_device_
+     return HI_SUCCESS;
+ }
+ 
+-#define QUERY_STATION_INFO_TIME  (5 * HZ)
++#define QUERY_STATION_INFO_TIME  (HZ)
+ /*****************************************************************************
+  函 数 名  : wal_cfg80211_fill_station_info
+  功能描述  : station_info结构赋值
+@@ -1172,6 +1172,13 @@ hi_u32 wal_cfg80211_send_query_station_event(oal_net_device_stru *netdev, mac_va
+         return ret;
+     }
+ 
++    /* Goke/OpenIPC: do not wait for the device here. Callers such as majestic
++     * poll get_station from their main thread, and the device's answer may
++     * come late or not at all, which blocked them for the whole timeout.
++     * Answer from the last report; the event handler refreshes it. */
++    wal_cfg80211_fill_station_info(sta_info, &hmac_vap->station_info);
++    return HI_SUCCESS;
++
+     /* info, boolean argument to function */
+     hi_s32 i_leftime = hi_wait_event_timeout(hmac_vap->query_wait_q, (hmac_vap->query_wait_q_flag == HI_TRUE),
+         QUERY_STATION_INFO_TIME);
+@@ -1380,7 +1387,7 @@ hi_u32 wal_cfg80211_add_virtual_intf_set_wireless_dev(oal_wireless_dev *wdev, ma
+ {
+     /* 对netdevice进行赋值 */
+     /* 对新创建的net_device 初始化对应参数 */
+-#if (_PRE_OS_VERSION == _PRE_OS_VERSION_LINUX)
++#if (_PRE_OS_VERSION == _PRE_OS_VERSION_LINUX) && defined(CONFIG_WIRELESS_EXT)
+     netdev->wireless_handlers = wal_get_g_iw_handler_def();
+ #endif
+     netdev->netdev_ops = wal_get_net_dev_ops();
+diff --git a/driver/wal/wal_ioctl.c b/driver/wal/wal_ioctl.c
+index d266569..b6e0e1f 100644
+--- a/driver/wal/wal_ioctl.c
++++ b/driver/wal/wal_ioctl.c
+@@ -332,10 +332,12 @@ oal_iw_handler_def_stru g_iw_handler_def =
+ {
+     .standard           = g_ast_iw_handlers,
+     .num_standard       = hi_array_size(g_ast_iw_handlers),
++#ifdef CONFIG_WEXT_PRIV
+     .private            = g_ast_iw_priv_handlers,
+     .num_private        = hi_array_size(g_ast_iw_priv_handlers),
+     .private_args       = g_ast_iw_priv_args,
+     .num_private_args   = hi_array_size(g_ast_iw_priv_args),
++#endif
+     .get_wireless_stats = HI_NULL
+ };
+ #endif
+diff --git a/driver/wal/wal_net.c b/driver/wal/wal_net.c
+index 0519589..40f00a5 100644
+--- a/driver/wal/wal_net.c
++++ b/driver/wal/wal_net.c
+@@ -2186,7 +2186,7 @@ hi_s32 wal_init_netdev(nl80211_iftype_uint8 type, oal_net_device_stru *netdev, o
+     hi_u8 ac_addr[ETHER_ADDR_LEN] = {0};
+ 
+     /* 对netdevice进行赋值 */
+-#if (_PRE_OS_VERSION_LINUX == _PRE_OS_VERSION)
++#if (_PRE_OS_VERSION_LINUX == _PRE_OS_VERSION) && defined(CONFIG_WIRELESS_EXT)
+     netdev->wireless_handlers = wal_get_g_iw_handler_def();
+ #endif
+     netdev->netdev_ops        = wal_get_net_dev_ops();

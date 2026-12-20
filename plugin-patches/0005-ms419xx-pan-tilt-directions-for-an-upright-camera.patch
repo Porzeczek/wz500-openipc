@@ -1,0 +1,66 @@
+From e17ff711e3bf26470fc62fdaa2b641bb76af73bc Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sun, 22 Nov 2026 09:43:00 +0000
+Subject: [PATCH 05/15] ms419xx: pan/tilt directions for an upright camera
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/ms419xx_calc.c   | 10 +++++++---
+ tests/ms419xx_test.c |  7 ++++---
+ 2 files changed, 11 insertions(+), 6 deletions(-)
+
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index 6f3e13f..898f7dc 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -8,13 +8,17 @@
+ #include <string.h>
+ 
+ // Channel map of the Annke WZ500, verified by driving each channel on the
+-// camera: A tilt, B pan (block 0x20, low duty, raised while moving as the
++// camera. Pan/tilt directions are for the camera standing upright (picture
++// neither flipped nor mirrored); hung upside down with the picture turned
++// 180 degrees, majestic turns both axes round itself. Measured hanging: raw
++// B 0 turned the view right and raw A 1 up, so upright it is the reverse.
++// A tilt, B pan (block 0x20, low duty, raised while moving as the
+ // vendor does), C zoom, D focus (block 0x00). VD line 0 is GPIO1_6, line 1
+ // GPIO1_7; the vendor's motor.ko calls them V and H.
+ const Ms4Channel ms4_channels[MS4_AXES] = {
+-    [MS4_PAN] = {.ppw = 0x28, .psum = 0x29, .intct = 0x2A, .vd = 1, .pos_raw = 0,
++    [MS4_PAN] = {.ppw = 0x28, .psum = 0x29, .intct = 0x2A, .vd = 1, .pos_raw = 1,
+                  .ppw_idle = 0x0C0C, .ppw_run = 0x7878, .burst = 64},
+-    [MS4_TILT] = {.ppw = 0x23, .psum = 0x24, .intct = 0x25, .vd = 0, .pos_raw = 1,
++    [MS4_TILT] = {.ppw = 0x23, .psum = 0x24, .intct = 0x25, .vd = 0, .pos_raw = 0,
+                   .ppw_idle = 0x0C0C, .ppw_run = 0x7878, .burst = 48},
+     [MS4_ZOOM] = {.ppw = 0x03, .psum = 0x04, .intct = 0x05, .vd = 0, .pos_raw = 1,
+                   .ppw_idle = 0x8A8A, .ppw_run = 0x8A8A, .burst = 48},
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index 0cd56a3..f94ca79 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -6,17 +6,18 @@
+ 
+ #include "act_ms419xx.h"
+ 
+-// Raw direction bits observed on the camera: B 0 = pan right, A 1 = tilt up,
++// Raw direction bits for an upright camera: B 1 = pan right, A 0 = tilt up
++// (measured hanging upside down, where they read the other way round),
+ // C 1 = zoom out (wide), D 0 = focus near.
+ TEST verbs_drive_the_measured_channels(void) {
+     int d[MS4_AXES];
+     ASSERT(ms4_verb_dirs(PTZ_RIGHT, d));
+     ASSERT_EQ(1, d[MS4_PAN]);
+-    ASSERT_EQ(0, ms4_raw(MS4_PAN, d[MS4_PAN]));
++    ASSERT_EQ(1, ms4_raw(MS4_PAN, d[MS4_PAN]));
+     ASSERT_EQ(0x29, ms4_channels[MS4_PAN].psum);
+ 
+     ASSERT(ms4_verb_dirs(PTZ_UP, d));
+-    ASSERT_EQ(1, ms4_raw(MS4_TILT, d[MS4_TILT]));
++    ASSERT_EQ(0, ms4_raw(MS4_TILT, d[MS4_TILT]));
+     ASSERT_EQ(0x24, ms4_channels[MS4_TILT].psum);
+ 
+     ASSERT(ms4_verb_dirs(PTZ_WIDE, d));
+-- 
+2.43.0
+

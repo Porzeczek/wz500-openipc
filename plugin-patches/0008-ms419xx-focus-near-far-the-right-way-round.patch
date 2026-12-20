@@ -1,0 +1,64 @@
+From 8f33770ea09568da88fd293a9a012d63b52877a4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 26 Nov 2026 12:57:58 +0000
+Subject: [PATCH 08/15] ms419xx: focus near/far the right way round
+
+Raw D 0 drives focus far, not near: on a second WZ500 the near button
+sharpened a far object. Checked by which of a near and a far object
+sharpens.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/ms419xx_calc.c   | 5 +++--
+ tests/ms419xx_test.c | 4 +++-
+ 2 files changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index 3fd26b7..47e2eb9 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -13,7 +13,8 @@
+ // neither flipped nor mirrored); hung upside down with the picture turned
+ // 180 degrees, majestic turns both axes round itself. Measured hanging: raw
+ // B 0 turned the view right and raw A 1 up, so upright it is the reverse.
+-// A tilt, B pan (block 0x20, low duty, raised while moving as the
++// Focus: raw D 0 drives focus far (checked on a second camera by which of a
++// near and a far object sharpens). A tilt, B pan (block 0x20, low duty, raised while moving as the
+ // vendor does), C zoom, D focus (block 0x00). VD line 0 is GPIO1_6, line 1
+ // GPIO1_7; the vendor's motor.ko calls them V and H.
+ const Ms4Channel ms4_channels[MS4_AXES] = {
+@@ -23,7 +24,7 @@ const Ms4Channel ms4_channels[MS4_AXES] = {
+                   .ppw_idle = 0x0C0C, .ppw_run = 0x7878, .burst = 48},
+     [MS4_ZOOM] = {.ppw = 0x03, .psum = 0x04, .intct = 0x05, .vd = 0, .pos_raw = 1,
+                   .ppw_idle = 0x8A8A, .ppw_run = 0x8A8A, .burst = 48},
+-    [MS4_FOCUS] = {.ppw = 0x08, .psum = 0x09, .intct = 0x0A, .vd = 1, .pos_raw = 1,
++    [MS4_FOCUS] = {.ppw = 0x08, .psum = 0x09, .intct = 0x0A, .vd = 1, .pos_raw = 0,
+                    .ppw_idle = 0x8A8A, .ppw_run = 0x8A8A, .burst = 16},
+ };
+ 
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index 9db639c..3cdd1a2 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -8,7 +8,7 @@
+ 
+ // Raw direction bits for an upright camera: B 1 = pan right, A 0 = tilt up
+ // (measured hanging upside down, where they read the other way round),
+-// C 1 = zoom out (wide), D 0 = focus near.
++// C 1 = zoom out (wide), D 1 = focus near.
+ TEST verbs_drive_the_measured_channels(void) {
+     int d[MS4_AXES];
+     ASSERT(ms4_verb_dirs(PTZ_RIGHT, d));
+@@ -27,6 +27,8 @@ TEST verbs_drive_the_measured_channels(void) {
+     ASSERT_EQ(0x04, ms4_channels[MS4_ZOOM].psum);
+ 
+     ASSERT(ms4_verb_dirs(PTZ_NEAR, d));
++    ASSERT_EQ(1, ms4_raw(MS4_FOCUS, d[MS4_FOCUS]));
++    ASSERT(ms4_verb_dirs(PTZ_FAR, d));
+     ASSERT_EQ(0, ms4_raw(MS4_FOCUS, d[MS4_FOCUS]));
+     ASSERT_EQ(0x09, ms4_channels[MS4_FOCUS].psum);
+     PASS();
+-- 
+2.43.0
+

@@ -1,0 +1,131 @@
+From 280034d310e72f5fe16f2a40334e67ec641146d6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 17:25:12 +0000
+Subject: [PATCH 13/15] ms419xx: long-range IR only when zoomed in
+
+The long-range pair lit with the night state alone, burning a bright
+spot into the middle of a wide picture. Now it lights at night with the
+zoom at farir_zoom or closer in (default -3000; the vendor lit it past
+~7x), follows the zoom when it stops, and stays off with the lens not
+homed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h |  3 +++
+ src/act_ms419xx.c     | 21 +++++++++++++++------
+ src/ms419xx_calc.c    |  4 ++++
+ tests/ms419xx_test.c  |  3 +++
+ 4 files changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index 2e3f314..3ed1e62 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -66,6 +66,8 @@ uint16_t ms4_intct_fill(int steps, int fill_pct);
+ //   zoom_slow=10..100 pan/tilt speed at full tele, percent of their speed at
+ //                     the wide end (default 35)
+ //   lens_home=0|1     home zoom and focus on their sensors at boot (default 1)
++//   farir_zoom=N      light the long-range IR pair at night only with the zoom
++//                     at N or closer in (default -3000; 1 = never)
+ #define MS4_CONF_PATH "/etc/ms419xx.conf"
+ #define MS4_UNSET (-1000000)
+ typedef struct Ms4Tune {
+@@ -76,6 +78,7 @@ typedef struct Ms4Tune {
+     int focus_near, focus_far;
+     int zoom_slow;
+     int lens_home;
++    int farir_zoom;   // long-range IR at night from this zoom position up (toward tele)
+ } Ms4Tune;
+ void ms4_tune_defaults(Ms4Tune *t);
+ bool ms4_tune_line(Ms4Tune *t, const char *line);
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 5c823b3..d47c70b 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -110,9 +110,9 @@ static const int vd_pin[2][2] = {{1, 6}, {1, 7}};
+ #define PI_GRP 3
+ static const int pi_pin[MS4_AXES] = {-1, -1, 6, 7};
+ // The long-range IR pair at the top of the WZ500 (the vendor's "whelp_neg",
+-// its GPIO 62 counted from 1): on, high, with the filter out at night. The
+-// vendor lights it only past ~7x zoom; with no zoom position yet it follows
+-// the night state alone.
++// its GPIO 62 counted from 1): on, high, at night with the zoom past
++// farir_zoom, as the vendor lit it only past ~7x. With the lens not homed it
++// stays off.
+ #define FARIR_GRP 7
+ #define FARIR_PIN 5
+ 
+@@ -485,14 +485,22 @@ static int core_night(void) {
+ 
+ // Swing the filter. Blocks for MS4_IRCUT_MS; called from the stepping thread
+ // with s_mu released.
+-static bool ircut_drive(bool night) {
++// The long-range pair for the night state and the zoom as they are now. Under
++// s_mu or not: a pin write, and an int read that a move may be changing.
++static bool farir_apply(bool night) {
++    bool on = night && s_lens_homed && s_pos[MS4_ZOOM] >= s_tune.farir_zoom;
+     gpio_out(FARIR_GRP, FARIR_PIN);
+-    gpio_set(FARIR_GRP, FARIR_PIN, night);
++    gpio_set(FARIR_GRP, FARIR_PIN, on);
++    return on;
++}
++
++static bool ircut_drive(bool night) {
++    bool far = farir_apply(night);
+     bool ok = wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE) && wr(MS4_IRCUT_REG, ms4_ircut(night));
+     sleep_us(MS4_IRCUT_MS * 1000L);
+     ok &= wr(MS4_IRCUT_REG, MS4_IRCUT_IDLE);
+     log_i("ms419xx: IR-cut to %s, long-range IR %s%s", night ? "night" : "day",
+-          night ? "on" : "off", ok ? "" : " (SPI failed)");
++          far ? "on" : "off", ok ? "" : " (SPI failed)");
+     return ok;
+ }
+ 
+@@ -805,6 +813,7 @@ static void *step_thread(void *arg) {
+                 told = -2;
+                 moving = false;
+                 pthread_mutex_lock(&s_mu);
++                if (s_ircut_cur == 1) farir_apply(true);   // the zoom may have crossed farir_zoom
+                 if (s_dirty) {
+                     save_pos_locked();
+                     if (!s_log_pos) {
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index e869d9b..2c3fe3f 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -127,6 +127,9 @@ void ms4_tune_defaults(Ms4Tune *t) {
+     t->focus_far = MS4_UNSET;
+     t->zoom_slow = 35;
+     t->lens_home = 1;
++    // The vendor lit the long-range pair only past ~7x: a narrow beam that
++    // burns a bright spot into the middle of a wide picture.
++    t->farir_zoom = -3000;
+ }
+ 
+ int ms4_pos_dir(int axis, int dir) { return axis == MS4_ZOOM ? -dir : dir; }
+@@ -201,6 +204,7 @@ bool ms4_tune_line(Ms4Tune *t, const char *line) {
+         {"zoom_tele", offsetof(Ms4Tune, zoom_tele)},
+         {"focus_near", offsetof(Ms4Tune, focus_near)},
+         {"focus_far", offsetof(Ms4Tune, focus_far)},
++        {"farir_zoom", offsetof(Ms4Tune, farir_zoom)},
+     };
+     for (size_t i = 0; i < sizeof lims / sizeof *lims; i++) {
+         if (strcmp(key, lims[i].k)) continue;
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index 12ae1e6..250d375 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -161,6 +161,9 @@ TEST lens_limits_and_tuning(void) {
+     ASSERT_EQ(0, t.zoom_tele);
+     ASSERT_EQ(35, t.zoom_slow);
+     ASSERT_EQ(1, t.lens_home);
++    ASSERT_EQ(-3000, t.farir_zoom);
++    ASSERT(ms4_tune_line(&t, "farir_zoom=1"));
++    ASSERT_EQ(1, t.farir_zoom);
+     ASSERT(ms4_tune_line(&t, "zoom_wide=-9500"));
+     ASSERT(ms4_tune_line(&t, "zoom_tele = -200"));
+     ASSERT(ms4_tune_line(&t, "focus_far=3000"));
+-- 
+2.43.0
+

@@ -1,0 +1,7 @@
+*.so binary
+*.ko binary
+*.bin binary
+*.tar binary
+*.jpg binary
+tools/ms419xx binary
+tools/lsadc binary

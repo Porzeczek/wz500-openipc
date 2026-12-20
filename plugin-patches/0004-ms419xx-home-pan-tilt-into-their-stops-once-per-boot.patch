@@ -1,0 +1,334 @@
+From 378bb94774a5011205d9ab1bd8375a4defb4071c Mon Sep 17 00:00:00 2001
+From: WZ500 port <noreply@example.invalid>
+Date: Sun, 22 Nov 2026 09:22:18 +0000
+Subject: [PATCH 04/15] ms419xx: home pan/tilt into their stops once per boot,
+ keep moves off them
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ include/act_ms419xx.h |  11 +++
+ src/act_ms419xx.c     | 157 +++++++++++++++++++++++++++++++++++++-----
+ src/ms419xx_calc.c    |   7 ++
+ tests/ms419xx_test.c  |  13 ++++
+ 4 files changed, 170 insertions(+), 18 deletions(-)
+
+diff --git a/include/act_ms419xx.h b/include/act_ms419xx.h
+index 4f87879..273773b 100644
+--- a/include/act_ms419xx.h
++++ b/include/act_ms419xx.h
+@@ -57,6 +57,17 @@ bool ms4_verb_dirs(enum PtzVerb v, int dir[MS4_AXES]);
+ // The raw direction bit for `axis` moving `dir` (+1/-1).
+ int ms4_raw(int axis, int dir);
+ 
++// Pan/tilt travel stop to stop, in PSUM microsteps (the vendor's hmaxstep /
++// vmaxstep from its dome json), and how far short of a stop a move ends.
++#define MS4_PAN_TRAVEL 13280
++#define MS4_TILT_TRAVEL 4840
++#define MS4_PAN_MARGIN 100
++#define MS4_TILT_MARGIN 60
++
++// How many of `want` steps an axis at `pos` may take in `dir` (+1/-1) without
++// leaving [margin, travel - margin]. 0 at a limit; `want` with no travel known.
++int ms4_clamp(int pos, int dir, int want, int travel, int margin);
++
+ // The IR-cut filter hangs on the chip's own bridge, register 0x2C: the vendor
+ // drives it with 0x6 (night: filter out) or 0x5 (day: filter in) for 250 ms and
+ // then leaves 0x4 (idle). Verified on the WZ500 by the picture's colour.
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 6f80c36..bcebe2b 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -26,10 +26,11 @@
+ //
+ // The shape is act_gpiostep's: emit() only records what is wanted, and the
+ // stepping thread turns it into bursts, one VD period at a time, so a stop
+-// lands within 25 ms. There is no homing and no soft limit yet: the vendor
+-// homes into the gearbox stops at boot (pan 13280, tilt 4840 of its steps),
+-// which is the next thing to port. Until then motion.c's watchdog bounds every
+-// held move.
++// lands within 25 ms. At the first open of a boot it homes pan and tilt into
++// their left/lower gearbox stops, as the vendor's self-check does (pan 13280,
++// tilt 4840 microsteps of travel), centres the head and from then on stops
++// every move short of the stops. The position survives a majestic restart in
++// M4_POS_PATH (tmpfs), so a boot homes once.
+ //
+ // The IR-cut filter's coil is on the chip too (register 0x2C), not on GPIO
+ // pads, so majestic's nightMode.irCutPin* must stay unset here -- their default
+@@ -125,6 +126,21 @@ static int s_ircut_want = -1;
+ static int s_ircut_cur = -1;
+ static int s_auto_night = -1;
+ 
++// Pan/tilt position, under s_mu, in microsteps from the left / lower stop.
++// Known once homed (a seek into both stops at the first open of a boot) or
++// restored from M4_POS_PATH, which lives on tmpfs and so dies with the boot --
++// exactly when the position stops being true.
++#define M4_POS_PATH "/tmp/ms419xx.pos"
++static int s_pos[2];
++static bool s_homed = false;
++static bool s_homing = false;
++static bool s_home_cancel = false;
++static bool s_dirty = false;
++static bool s_limit_said[2][2];
++
++static int travel_of(int a) { return a == MS4_PAN ? MS4_PAN_TRAVEL : MS4_TILT_TRAVEL; }
++static int margin_of(int a) { return a == MS4_PAN ? MS4_PAN_MARGIN : MS4_TILT_MARGIN; }
++
+ // How often the idle thread looks at the core's night state and at the chip.
+ #define M4_POLL_MS 2000
+ 
+@@ -310,6 +326,83 @@ static void chip_check(void) {
+     if (!chip_init()) log_e("ms419xx: the motor chip does not come back");
+ }
+ 
++// ---- position and homing ------------------------------------------------------
++
++static void save_pos_locked(void) {
++    FILE *f = fopen(M4_POS_PATH, "w");
++    if (f) {
++        fprintf(f, "%d %d\n", s_pos[MS4_PAN], s_pos[MS4_TILT]);
++        fclose(f);
++    }
++    s_dirty = false;
++}
++
++static bool restore_pos_locked(void) {
++    FILE *f = fopen(M4_POS_PATH, "r");
++    if (!f) return false;
++    int p = -1, t = -1;
++    bool ok = fscanf(f, "%d %d", &p, &t) == 2 && p >= 0 && p <= MS4_PAN_TRAVEL && t >= 0 &&
++              t <= MS4_TILT_TRAVEL;
++    fclose(f);
++    if (ok) {
++        s_pos[MS4_PAN] = p;
++        s_pos[MS4_TILT] = t;
++    }
++    return ok;
++}
++
++static bool seek_wanted(void) {
++    pthread_mutex_lock(&s_mu);
++    bool r = s_run && !s_home_cancel;
++    pthread_mutex_unlock(&s_mu);
++    return r;
++}
++
++// Drive one axis `total` microsteps in `dir`, burst by burst, ignoring limits.
++// Blocking; the stepping thread only, with s_mu released. False if stopped.
++static bool drive(int a, int dir, int total) {
++    const Ms4Channel *c = &ms4_channels[a];
++    bool ok = wr(c->ppw, c->ppw_run);
++    while (ok && total > 0 && seek_wanted()) {
++        int n = total < c->burst ? total : c->burst;
++        ok &= wr(c->intct, ms4_intct(n));
++        ok &= wr(c->psum, ms4_psum(n, ms4_raw(a, dir)));
++        gpio_set(vd_pin[c->vd][0], vd_pin[c->vd][1], true);
++        sleep_us(100);
++        gpio_set(vd_pin[c->vd][0], vd_pin[c->vd][1], false);
++        sleep_us(MS4_VD_US - 100);
++        total -= n;
++    }
++    wr(c->psum, ms4_psum(0, 0));
++    wr(c->ppw, c->ppw_idle);
++    return ok && total <= 0;
++}
++
++// Into the left and lower stops, past the whole travel (the motor slips
++// against the stop, as the vendor's own self-check at boot does), then to the
++// middle. Called without s_mu.
++static void home(void) {
++    log_i("ms419xx: homing pan (%d) and tilt (%d)", MS4_PAN_TRAVEL, MS4_TILT_TRAVEL);
++    ptz_motion_report(1, -1, -1);
++    bool ok = drive(MS4_PAN, -1, MS4_PAN_TRAVEL + MS4_PAN_TRAVEL / 10) &&
++              drive(MS4_TILT, -1, MS4_TILT_TRAVEL + MS4_TILT_TRAVEL / 10) &&
++              drive(MS4_PAN, 1, MS4_PAN_TRAVEL / 2) &&
++              drive(MS4_TILT, 1, MS4_TILT_TRAVEL / 2);
++    ptz_motion_report(0, -1, -1);
++    pthread_mutex_lock(&s_mu);
++    if (ok) {
++        s_pos[MS4_PAN] = MS4_PAN_TRAVEL / 2;
++        s_pos[MS4_TILT] = MS4_TILT_TRAVEL / 2;
++        s_homed = true;
++        save_pos_locked();
++        log_i("ms419xx: homed, centred at pan %d tilt %d", s_pos[MS4_PAN], s_pos[MS4_TILT]);
++    } else {
++        log_w("ms419xx: homing did not finish%s; pan/tilt run without limits until "
++              "majestic restarts", s_home_cancel ? " (stopped)" : "");
++    }
++    pthread_mutex_unlock(&s_mu);
++}
++
+ // ---- stepping thread --------------------------------------------------------
+ 
+ static int report_axis(const int dir[MS4_AXES]) {
+@@ -328,6 +421,19 @@ static void *step_thread(void *arg) {
+     bool was[MS4_AXES] = {false};
+     int told = -2;
+     pthread_mutex_lock(&s_mu);
++    if (restore_pos_locked()) {
++        s_homed = true;
++        log_i("ms419xx: position pan %d tilt %d kept from this boot", s_pos[MS4_PAN],
++              s_pos[MS4_TILT]);
++    } else {
++        s_homing = true;
++        s_home_cancel = false;
++        pthread_mutex_unlock(&s_mu);
++        home();
++        pthread_mutex_lock(&s_mu);
++        s_homing = false;
++        for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;   // nothing armed during the seek
++    }
+     while (s_run) {
+         int dir[MS4_AXES], steps[MS4_AXES];
+         unsigned gen[MS4_AXES];
+@@ -339,6 +445,16 @@ static void *step_thread(void *arg) {
+             if (!dir[a]) continue;
+             steps[a] = ms4_channels[a].burst;
+             if (s_left[a] >= 0 && steps[a] > s_left[a]) steps[a] = s_left[a];
++            if ((a == MS4_PAN || a == MS4_TILT) && s_homed) {
++                steps[a] = ms4_clamp(s_pos[a], dir[a], steps[a], travel_of(a), margin_of(a));
++                bool *said = &s_limit_said[a][dir[a] > 0];
++                if (steps[a] <= 0 && !*said) {
++                    log_i("ms419xx: %s at its limit", a == MS4_PAN ? "pan" : "tilt");
++                    *said = true;
++                } else if (steps[a] > 0) {
++                    s_limit_said[a][dir[a] < 0] = false;
++                }
++            }
+             if (steps[a] <= 0) {
+                 s_dir[a] = dir[a] = 0;
+                 continue;
+@@ -358,6 +474,11 @@ static void *step_thread(void *arg) {
+                 told = -2;
+                 moving = false;
+                 pthread_mutex_lock(&s_mu);
++                if (s_dirty) {
++                    save_pos_locked();
++                    log_i("ms419xx: pan at %d of %d, tilt at %d of %d", s_pos[MS4_PAN],
++                          MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL);
++                }
+                 continue;   // a verb may have arrived meanwhile
+             }
+             if (s_ircut_want >= 0) {
+@@ -386,7 +507,6 @@ static void *step_thread(void *arg) {
+         }
+         pthread_mutex_unlock(&s_mu);
+ 
+-        bool first = !moving;
+         if (!moving) {
+             told = report_axis(dir);
+             if (told != -2) ptz_motion_report(1, told, -1);
+@@ -412,18 +532,6 @@ static void *step_thread(void *arg) {
+         for (int l = 0; l < 2; l++) {
+             if (line[l]) gpio_set(vd_pin[l][0], vd_pin[l][1], true);
+         }
+-        if (first) {
+-            // What the chip and the VD pins hold at the first pulse of a move.
+-            for (int a = 0; a < MS4_AXES; a++) {
+-                if (!dir[a]) continue;
+-                const Ms4Channel *c = &ms4_channels[a];
+-                log_i("ms419xx: axis %d psum %#04x=%#06x intct=%#06x ppw=%#06x vd%d", a, c->psum,
+-                      rd(c->psum), rd(c->intct), rd(c->ppw), c->vd);
+-            }
+-            log_i("ms419xx: GPIO1 dir=%#04x data=%#04x (VD high), pad38=%#x pad3c=%#x",
+-                  mmio_r(GPIO_DIR(1)) & 0xFF, mmio_r(GPIO_BASE(1) + 0x3FC) & 0xFF,
+-                  mmio_r(0x100C0038), mmio_r(0x100C003C));
+-        }
+         sleep_us(100);
+         for (int l = 0; l < 2; l++) {
+             if (line[l]) gpio_set(vd_pin[l][0], vd_pin[l][1], false);
+@@ -436,6 +544,12 @@ static void *step_thread(void *arg) {
+             for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
+             continue;
+         }
++        for (int a = 0; a < 2; a++) {
++            if (dir[a] && s_homed) {
++                s_pos[a] += dir[a] * steps[a];
++                s_dirty = true;
++            }
++        }
+         for (int a = 0; a < MS4_AXES; a++) {
+             if (dir[a] && s_left[a] > 0 && gen[a] == s_gen[a]) {
+                 s_left[a] -= steps[a];
+@@ -443,6 +557,7 @@ static void *step_thread(void *arg) {
+             }
+         }
+     }
++    if (s_dirty) save_pos_locked();
+     pthread_mutex_unlock(&s_mu);
+     for (int a = 0; a < MS4_AXES; a++) {
+         if (was[a]) {
+@@ -521,6 +636,9 @@ static bool m4_open(void) {
+                   key, pin);
+         }
+     }
++    s_homed = false;
++    s_homing = false;
++    s_dirty = false;
+     s_ircut_want = -1;
+     s_ircut_cur = -1;
+     s_auto_night = -1;
+@@ -584,8 +702,11 @@ static bool m4_emit(enum PtzVerb v, int speed) {
+     bool ok = true;
+     if (v == PTZ_STOP) {
+         for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
++        if (s_homing) s_home_cancel = true;
+     } else if (v == PTZ_DAY || v == PTZ_NIGHT) {
+         s_ircut_want = v == PTZ_NIGHT;
++    } else if (s_homing) {
++        ok = false;   // the head is seeking its stops; a move has nowhere to go yet
+     } else {
+         ok = arm_locked(v, -1);
+     }
+@@ -598,7 +719,7 @@ static bool m4_move_steps(enum PtzVerb v, int steps, int speed) {
+     (void)speed;
+     if (steps <= 0 || !ptz_verb_is_pantilt(v)) return false;
+     pthread_mutex_lock(&s_mu);
+-    bool ok = arm_locked(v, steps);
++    bool ok = !s_homing && arm_locked(v, steps);
+     if (ok) pthread_cond_signal(&s_cv);
+     pthread_mutex_unlock(&s_mu);
+     return ok;
+diff --git a/src/ms419xx_calc.c b/src/ms419xx_calc.c
+index e1f904a..6f3e13f 100644
+--- a/src/ms419xx_calc.c
++++ b/src/ms419xx_calc.c
+@@ -90,3 +90,10 @@ int ms4_metric(const char *page, const char *name) {
+     }
+     return -1;
+ }
++
++int ms4_clamp(int pos, int dir, int want, int travel, int margin) {
++    if (travel <= 0 || want <= 0) return want > 0 ? want : 0;
++    int room = dir > 0 ? (travel - margin) - pos : pos - margin;
++    if (room <= 0) return 0;
++    return want < room ? want : room;
++}
+diff --git a/tests/ms419xx_test.c b/tests/ms419xx_test.c
+index e5ce4db..0cd56a3 100644
+--- a/tests/ms419xx_test.c
++++ b/tests/ms419xx_test.c
+@@ -104,7 +104,20 @@ TEST init_sequence_is_the_vendors(void) {
+     PASS();
+ }
+ 
++// A homed axis stops short of its stops; an unhomed one (travel 0) is free.
++TEST clamp_keeps_off_the_stops(void) {
++    ASSERT_EQ(64, ms4_clamp(5000, 1, 64, 13280, 100));
++    ASSERT_EQ(30, ms4_clamp(13150, 1, 64, 13280, 100));
++    ASSERT_EQ(0, ms4_clamp(13180, 1, 64, 13280, 100));
++    ASSERT_EQ(0, ms4_clamp(13300, 1, 64, 13280, 100));
++    ASSERT_EQ(20, ms4_clamp(120, -1, 64, 13280, 100));
++    ASSERT_EQ(0, ms4_clamp(100, -1, 64, 13280, 100));
++    ASSERT_EQ(64, ms4_clamp(0, -1, 64, 0, 100));
++    PASS();
++}
++
+ SUITE(ms419xx_suite) {
++    RUN_TEST(clamp_keeps_off_the_stops);
+     RUN_TEST(verbs_drive_the_measured_channels);
+     RUN_TEST(vd_lines_as_measured);
+     RUN_TEST(diagonals_drive_both_axes);
+-- 
+2.43.0
+

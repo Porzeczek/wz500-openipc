@@ -1,0 +1,181 @@
+From 7e24d43c1b2521821ec1d1ebfb9ef2812baa5227 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 11:40:41 +0000
+Subject: [PATCH 10/15] ms419xx: step-based focus search (af3), quieter log
+
+With focus homed on its sensor the position is known, so the backend
+offers af3's hooks: exact microstep moves that block the focus worker
+until the stepping thread has made them, the position from the near
+limit, and the last direction. af2's timed sweeps found the crest on
+this gear but landed off it on the way back.
+
+Focus-only moves no longer log a position line each.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 85 ++++++++++++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 84 insertions(+), 1 deletion(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 1acb030..249f9c4 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -59,6 +59,7 @@
+ #include <pthread.h>
+ #include <stdint.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+@@ -117,6 +118,14 @@ static const int pi_pin[MS4_AXES] = {-1, -1, 6, 7};
+ 
+ static pthread_mutex_t s_mu = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t s_cv = PTHREAD_COND_INITIALIZER;
++// Broadcast by the stepping thread after every burst and every stop, for a
++// caller waiting on a counted move (focus_step).
++static pthread_cond_t s_done_cv = PTHREAD_COND_INITIALIZER;
++// The way focus last moved (+1 far, -1 near, 0 not known), and whether pan,
++// tilt or zoom moved since the position was last logged (focus steps of a
++// focus search are not worth a line each).
++static int s_focus_last = 0;
++static bool s_log_pos = false;
+ static pthread_t s_thread;
+ static bool s_thread_valid = false;
+ static int s_run = 0;
+@@ -709,6 +718,7 @@ static void *step_thread(void *arg) {
+             }
+             if (steps[a] <= 0) {
+                 s_dir[a] = dir[a] = 0;
++                pthread_cond_broadcast(&s_done_cv);
+                 continue;
+             }
+             any = true;
+@@ -729,7 +739,9 @@ static void *step_thread(void *arg) {
+                 pthread_mutex_lock(&s_mu);
+                 if (s_dirty) {
+                     save_pos_locked();
+-                    if (s_lens_homed) {
++                    if (!s_log_pos) {
++                        // a focus search: no line per step
++                    } else if (s_lens_homed) {
+                         log_i("ms419xx: pan at %d of %d, tilt at %d of %d, zoom %d, focus %d",
+                               s_pos[MS4_PAN], MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL,
+                               s_pos[MS4_ZOOM], s_pos[MS4_FOCUS]);
+@@ -737,6 +749,7 @@ static void *step_thread(void *arg) {
+                         log_i("ms419xx: pan at %d of %d, tilt at %d of %d", s_pos[MS4_PAN],
+                               MS4_PAN_TRAVEL, s_pos[MS4_TILT], MS4_TILT_TRAVEL);
+                     }
++                    s_log_pos = false;
+                 }
+                 continue;   // a verb may have arrived meanwhile
+             }
+@@ -815,15 +828,19 @@ static void *step_thread(void *arg) {
+             if (dir[a] && (a < 2 ? s_homed : s_lens_homed)) {
+                 s_pos[a] += ms4_pos_dir(a, dir[a]) * steps[a];
+                 s_dirty = true;
++                if (a != MS4_FOCUS) s_log_pos = true;
+             }
+         }
++        if (dir[MS4_FOCUS]) s_focus_last = dir[MS4_FOCUS];
+         for (int a = 0; a < MS4_AXES; a++) {
+             if (dir[a] && s_left[a] > 0 && gen[a] == s_gen[a]) {
+                 s_left[a] -= steps[a];
+                 if (s_left[a] <= 0) s_dir[a] = 0;
+             }
+         }
++        pthread_cond_broadcast(&s_done_cv);
+     }
++    pthread_cond_broadcast(&s_done_cv);
+     if (s_dirty) save_pos_locked();
+     pthread_mutex_unlock(&s_mu);
+     for (int a = 0; a < MS4_AXES; a++) {
+@@ -941,6 +958,7 @@ static void m4_close(void) {
+     for (int a = 0; a < MS4_AXES; a++) s_dir[a] = 0;
+     s_run = 0;
+     pthread_cond_signal(&s_cv);
++    pthread_cond_broadcast(&s_done_cv);   // a focus_step caller waiting on a move
+     bool join = s_thread_valid;
+     pthread_t t = s_thread;
+     s_thread_valid = false;
+@@ -1079,6 +1097,65 @@ static bool m4_preset(enum PtzPresetOp op, int n) {
+ 
+ static bool m4_has_presets(void) { return true; }
+ 
++// ---- step-based focus (af3) ------------------------------------------------------
++//
++// With the focus homed on its sensor its position is known, so the focus search
++// runs af3: exact microstep moves, a settle before each reading, and a return to
++// the best position from a fixed side, rather than af2's timed sweeps, which
++// landed off the crest on this gear. af3 counts from the near end of the travel;
++// that is focus_near here (the sensor edge is 0).
++#define M4_FOCUS_TRAVEL 7000      // near limit -2800 to past the farthest crest seen (+1700)
++#define M4_FOCUS_BACKLASH 80      // microsteps, an estimate; af3 lands by the picture anyway
++
++static int focus_origin(void) { return s_tune.focus_near != MS4_UNSET ? s_tune.focus_near : -2800; }
++
++// Move focus exactly n microsteps (dir +1 far, -1 near); blocks the caller (the
++// focus worker) until the stepping thread has done it. Returns what moved: less
++// at a limit, 0 if refused (homing, closed).
++static int m4_focus_step(int dir, int n) {
++    if (n <= 0 || !dir) return 0;
++    pthread_mutex_lock(&s_mu);
++    if (!s_run || s_homing) {
++        pthread_mutex_unlock(&s_mu);
++        return 0;
++    }
++    int from = s_pos[MS4_FOCUS];
++    s_dir[MS4_FOCUS] = dir > 0 ? 1 : -1;
++    s_left[MS4_FOCUS] = n;
++    unsigned g = ++s_gen[MS4_FOCUS];
++    pthread_cond_signal(&s_cv);
++    while (s_run && s_dir[MS4_FOCUS] && s_gen[MS4_FOCUS] == g) {
++        pthread_cond_wait(&s_done_cv, &s_mu);
++    }
++    int moved = s_lens_homed ? abs(s_pos[MS4_FOCUS] - from) : n - (s_left[MS4_FOCUS] > 0 ? s_left[MS4_FOCUS] : 0);
++    pthread_mutex_unlock(&s_mu);
++    return moved;
++}
++
++// The reference is taken at open, on the sensor: here it only says whether it was.
++static bool m4_focus_home(void) {
++    pthread_mutex_lock(&s_mu);
++    bool ok = s_lens_homed && !s_homing;
++    pthread_mutex_unlock(&s_mu);
++    return ok;
++}
++
++static int m4_focus_pos(void) {
++    pthread_mutex_lock(&s_mu);
++    bool homed = s_lens_homed;
++    int p = s_pos[MS4_FOCUS] - focus_origin();
++    pthread_mutex_unlock(&s_mu);
++    if (!homed) return -1;   // not known
++    return p < 0 ? 0 : p;
++}
++
++static int m4_focus_last_dir(void) {
++    pthread_mutex_lock(&s_mu);
++    int d = s_focus_last;
++    pthread_mutex_unlock(&s_mu);
++    return d;
++}
++
+ static const char *m4_proto_name(void) { return "ms419xx"; }
+ static bool m4_wake_noop(void) { return true; }
+ static int m4_fd_none(void) { return -1; }
+@@ -1100,4 +1177,10 @@ const Actuator act_ms419xx = {
+     .wake = m4_wake_noop,
+     .fd = m4_fd_none,
+     .derives_mag = false,
++    .focus_steps = M4_FOCUS_TRAVEL,
++    .focus_backlash_steps = M4_FOCUS_BACKLASH,
++    .focus_step = m4_focus_step,
++    .focus_home = m4_focus_home,
++    .focus_pos = m4_focus_pos,
++    .focus_last_dir = m4_focus_last_dir,
+ };
+-- 
+2.43.0
+

@@ -1,0 +1,27 @@
+From 2f33edb06840b57c5d84f40f17b14f3bbeebba45 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 17:29:31 +0000
+Subject: [PATCH 15/15] ms419xx: lamp state starts unknown on a failed read
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index 2df3eb2..044ee6c 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -862,7 +862,7 @@ static void *step_thread(void *arg) {
+             if (pthread_cond_timedwait(&s_cv, &s_mu, &until) == ETIMEDOUT && s_run) {
+                 pthread_mutex_unlock(&s_mu);
+                 chip_check();
+-                int lamp;
++                int lamp = -1;
+                 int night = core_night(&lamp);
+                 pthread_mutex_lock(&s_mu);
+                 if (lamp != s_lamp) {
+-- 
+2.43.0
+

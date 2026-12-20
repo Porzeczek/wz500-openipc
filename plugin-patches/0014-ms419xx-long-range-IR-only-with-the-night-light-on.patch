@@ -1,0 +1,109 @@
+From 88b3c766a579cd995d218dc3b010a7999a340db8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 27 Nov 2026 17:29:03 +0000
+Subject: [PATCH 14/15] ms419xx: long-range IR only with the night light on
+
+The pair also waits for the core's night light: light_enabled from
+/metrics, or night_light_duty > 0, read with picture_night every 2 s. A
+night with the IR lamp off (colour night on a white light, or the lamp
+switched off) leaves it dark too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01AK7ggH7cjvfFkr9uEgkBAJ
+---
+ src/act_ms419xx.c | 28 ++++++++++++++++++++++------
+ 1 file changed, 22 insertions(+), 6 deletions(-)
+
+diff --git a/src/act_ms419xx.c b/src/act_ms419xx.c
+index d47c70b..2df3eb2 100644
+--- a/src/act_ms419xx.c
++++ b/src/act_ms419xx.c
+@@ -142,6 +142,8 @@ static unsigned s_gen[MS4_AXES];
+ static int s_ircut_want = -1;
+ static int s_ircut_cur = -1;
+ static int s_auto_night = -1;
++// The core's night light, as last read (1 on, 0 off, -1 not known).
++static int s_lamp = -1;
+ 
+ // Pan/tilt position, under s_mu, in microsteps from the left / lower stop.
+ // Known once homed (a seek into both stops at the first open of a boot) or
+@@ -449,7 +451,9 @@ static bool chip_init(void) {
+ // The core's picture_night from its own /metrics page (0 day, 1 night, -1 not
+ // known). majestic moves an IR-cut filter only through GPIO pads; this one hangs
+ // on the motor chip, so the filter follows the picture from here instead.
+-static int core_night(void) {
++// *lamp: whether the core has its night light on (light_enabled, else
++// night_light_duty > 0; -1 when the page says neither).
++static int core_night(int *lamp) {
+     int port = config_get_int("system", "webPort");
+     if (port <= 0 || port > 65535) port = 80;
+     int fd = socket(AF_INET, SOCK_STREAM, 0);
+@@ -462,7 +466,8 @@ static int core_night(void) {
+     sa.sin_family = AF_INET;
+     sa.sin_port = htons((uint16_t)port);
+     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+-    int night = -1;
++    int night = -1, light = -1, duty = -1;
++    *lamp = -1;
+     if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0) {
+         static const char req[] = "GET /metrics HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n";
+         if (send(fd, req, sizeof req - 1, 0) == (ssize_t)(sizeof req - 1)) {
+@@ -470,9 +475,12 @@ static int core_night(void) {
+             static char buf[4096 + 128];
+             size_t keep = 0;
+             ssize_t n;
+-            while (night < 0 && (n = recv(fd, buf + keep, sizeof buf - 1 - keep, 0)) > 0) {
++            while ((night < 0 || light < 0) &&
++                   (n = recv(fd, buf + keep, sizeof buf - 1 - keep, 0)) > 0) {
+                 buf[keep + n] = 0;
+-                night = ms4_metric(buf, "picture_night");
++                if (night < 0) night = ms4_metric(buf, "picture_night");
++                if (light < 0) light = ms4_metric(buf, "light_enabled");
++                if (duty < 0) duty = ms4_metric(buf, "night_light_duty");
+                 size_t len = keep + (size_t)n;
+                 keep = len < 127 ? len : 127;
+                 memmove(buf, buf + len - keep, keep);
+@@ -480,6 +488,7 @@ static int core_night(void) {
+         }
+     }
+     close(fd);
++    *lamp = light >= 0 ? light != 0 : duty >= 0 ? duty > 0 : -1;
+     return night;
+ }
+ 
+@@ -488,7 +497,7 @@ static int core_night(void) {
+ // The long-range pair for the night state and the zoom as they are now. Under
+ // s_mu or not: a pin write, and an int read that a move may be changing.
+ static bool farir_apply(bool night) {
+-    bool on = night && s_lens_homed && s_pos[MS4_ZOOM] >= s_tune.farir_zoom;
++    bool on = night && s_lamp != 0 && s_lens_homed && s_pos[MS4_ZOOM] >= s_tune.farir_zoom;
+     gpio_out(FARIR_GRP, FARIR_PIN);
+     gpio_set(FARIR_GRP, FARIR_PIN, on);
+     return on;
+@@ -853,8 +862,14 @@ static void *step_thread(void *arg) {
+             if (pthread_cond_timedwait(&s_cv, &s_mu, &until) == ETIMEDOUT && s_run) {
+                 pthread_mutex_unlock(&s_mu);
+                 chip_check();
+-                int night = core_night();
++                int lamp;
++                int night = core_night(&lamp);
+                 pthread_mutex_lock(&s_mu);
++                if (lamp != s_lamp) {
++                    log_i("ms419xx: night light %s", lamp > 0 ? "on" : lamp == 0 ? "off" : "not reported");
++                    s_lamp = lamp;
++                    if (s_ircut_cur == 1) farir_apply(true);
++                }
+                 if (night >= 0 && night != s_auto_night) {
+                     s_auto_night = night;
+                     if (night != s_ircut_cur && s_ircut_want < 0) s_ircut_want = night;
+@@ -1017,6 +1032,7 @@ static bool m4_open(void) {
+     s_ircut_want = -1;
+     s_ircut_cur = -1;
+     s_auto_night = -1;
++    s_lamp = -1;
+     s_run = 1;
+     pthread_attr_t attr;
+     pthread_attr_init(&attr);
+-- 
+2.43.0
+
